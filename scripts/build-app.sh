@@ -26,7 +26,7 @@ for build_arch in "${BUILD_ARCHS[@]}"; do
     common=(-O -sdk "$SDK_PATH" -target "${build_arch}-apple-macosx${DEPLOYMENT_TARGET}" -module-cache-path "$module_cache")
     hook_core_build "$output_dir" "$SDK_PATH" "${build_arch}-apple-macosx${DEPLOYMENT_TARGET}"
     reset_news_core_build "$output_dir" "$SDK_PATH" "${build_arch}-apple-macosx${DEPLOYMENT_TARGET}"
-    swiftc "${common[@]}" -I "$output_dir" -L "$output_dir" -lHookCore -lResetNewsCore \
+    swiftc "${common[@]}" -j 2 -I "$output_dir" -L "$output_dir" -lHookCore -lResetNewsCore \
         Sources/*.swift -o "$output_dir/GPTTouchBarHUD"
     swiftc "${common[@]}" -I "$output_dir" -L "$output_dir" -lHookCore HookHelper/main.swift -o "$output_dir/HookEmitter"
     app_slices+=("$output_dir/GPTTouchBarHUD")

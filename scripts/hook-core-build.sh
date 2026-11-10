@@ -11,7 +11,7 @@ hook_core_build() {
     compiler="$(type -P swiftc)"
     module_cache="$(swift_module_cache_path "$target" "$sdk_path")"
     # These are the original production HookCore flags, also used by core tests.
-    local flags=(-O -sdk "$sdk_path" -target "$target" -module-cache-path "$module_cache"
+    local flags=(-O -j 2 -sdk "$sdk_path" -target "$target" -module-cache-path "$module_cache"
         -parse-as-library -emit-module -emit-library -static -module-name HookCore)
     expected_configuration="$(python3 scripts/core_library_build_key.py --compiler "$compiler" \
         --sdk "$sdk_path" --helper scripts/hook-core-build.sh --sources HookCore/*.swift \

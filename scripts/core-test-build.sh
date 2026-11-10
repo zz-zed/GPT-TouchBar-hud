@@ -28,7 +28,7 @@ done
 # Always rebuild on entry. Local invocations cannot accidentally consume a stale
 # library after changing SDK, compiler flags, or a file with a preserved mtime.
 rm -f "$CORE_TEST_LIBRARY" "$CORE_TEST_MODULE_DIR/HUDCoreTestSupport.swiftmodule"
-swiftc "${CORE_TEST_FLAGS[@]}" -parse-as-library -enable-testing \
+swiftc "${CORE_TEST_FLAGS[@]}" -j 2 -parse-as-library -enable-testing \
     -emit-library -static -emit-module -module-name HUDCoreTestSupport \
     "${core_test_sources[@]}" \
     -emit-module-path "$CORE_TEST_MODULE_DIR/HUDCoreTestSupport.swiftmodule" \
