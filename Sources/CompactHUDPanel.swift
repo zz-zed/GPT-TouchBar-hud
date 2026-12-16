@@ -38,7 +38,7 @@ final class CompactHUDPanel: NSPanel {
     func orderFrontPinned() {
         positionInitialFrameIfNeeded()
         recoverPositionIfOffscreen()
-        orderFrontRegardless()
+        if !isVisible || !isOnActiveSpace || !occlusionState.contains(.visible) { orderFrontRegardless() }
     }
 
     func recoverPositionIfOffscreen() {
@@ -58,7 +58,8 @@ final class CompactHUDPanel: NSPanel {
             let left = a.intersection(frame), right = b.intersection(frame)
             return (left.isNull ? 0 : left.width * left.height) < (right.isNull ? 0 : right.width * right.height)
         } ?? areas[0]
-        setFrameOrigin(Self.clampedOrigin(frame: frame, usable: target))
+        let origin = Self.clampedOrigin(frame: frame, usable: target)
+        if frame.origin != origin { setFrameOrigin(origin) }
     }
 
     static func clampedOrigin(frame: NSRect, usable: NSRect) -> NSPoint {

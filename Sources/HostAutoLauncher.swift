@@ -32,6 +32,10 @@ enum HostAutoLauncher {
 
     static func clearManualQuitLock() {
         manualQuitLockURLs.forEach { try? FileManager.default.removeItem(at: $0) }
+        // A stable process ends the burst, even after a manual recovery launch.
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 120) {
+            _ = unlink(appSupportDirectory.appendingPathComponent("auto-launch.retry").path)
+        }
     }
 
     static func markManualQuit() {
@@ -142,10 +146,21 @@ struct HostAutoLaunchManager {
         let destination = plistURL(label: AppIdentity.launchAgentLabel)
         try validateCurrentPlistIfPresent(at: destination)
         try removeOwnedLegacyRegistration()
+        let expected = Self.launchAgentPlist(scriptPath: scriptURL.path, appPath: appBundleURL.path)
+        if fileManager.fileExists(atPath: destination.path), try Data(contentsOf: destination) == Data(expected.utf8) {
+            let result = try runLaunchctl(["print", "\(domain)/\(AppIdentity.launchAgentLabel)"])
+            // The plist can match on disk while launchd still has a previous app path loaded.
+            if result.status == 0 {
+                let fields = Set(result.output.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) })
+                if fields.contains("path = " + destination.path), fields.contains(scriptURL.path),
+                   fields.contains(appBundleURL.path), fields.contains("run interval = 10 seconds") { return }
+            } else if !result.isMissingService {
+                throw HostAutoLaunchError.commandFailed("print", result.status)
+            }
+        }
         try fileManager.createDirectory(at: launchAgentsDirectory, withIntermediateDirectories: true)
         try unload(label: AppIdentity.launchAgentLabel)
-        try Self.launchAgentPlist(scriptPath: scriptURL.path, appPath: appBundleURL.path)
-            .write(to: destination, atomically: true, encoding: .utf8)
+        try expected.write(to: destination, atomically: true, encoding: .utf8)
         try requireSuccess(["bootstrap", domain, destination.path])
         try requireSuccess(["print", "\(domain)/\(AppIdentity.launchAgentLabel)"])
     }
@@ -241,7 +256,7 @@ struct HostAutoLaunchManager {
             <key>RunAtLoad</key>
             <true/>
             <key>StartInterval</key>
-            <integer>5</integer>
+            <integer>10</integer>
         </dict>
         </plist>
         """

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 enum CodexAppServerError: LocalizedError {
     case runtimeNotFound
@@ -92,7 +93,10 @@ final class CodexAppServerClient: AccountUsageClient {
     private let queue = DispatchQueue(label: "GPTTouchBarHUD.CodexAppServerClient")
 
     private var process: Process?
-    private var inputPipe: Pipe?
+    private var writer: DispatchIO?
+    private var pendingWrites = Set<Int>()
+    private let requestTimeout: TimeInterval
+    private var consecutiveTimeouts = 0
     private var outputPipe: Pipe?
     private var errorPipe: Pipe?
     private var outputBuffer = AppServerLineBuffer()
@@ -108,8 +112,16 @@ final class CodexAppServerClient: AccountUsageClient {
     private var nextRequestId = 1
     private var pendingResponses: [Int: (Result<Any, Error>) -> Void] = [:]
 
-    var onRateLimitsUpdated: (() -> Void)?
-    var onAccountUpdated: (() -> Void)?
+    private var rateLimitsUpdatedHandler: (() -> Void)?
+    private var accountUpdatedHandler: (() -> Void)?
+    var onRateLimitsUpdated: (() -> Void)? {
+        get { queue.sync { rateLimitsUpdatedHandler } }
+        set { queue.async { self.rateLimitsUpdatedHandler = newValue } }
+    }
+    var onAccountUpdated: (() -> Void)? {
+        get { queue.sync { accountUpdatedHandler } }
+        set { queue.async { self.accountUpdatedHandler = newValue } }
+    }
     var onConnectionClosed: ((Error) -> Void)? {
         get { queue.sync { connectionClosedHandler } }
         set { queue.async { self.connectionClosedHandler = newValue } }
@@ -117,7 +129,10 @@ final class CodexAppServerClient: AccountUsageClient {
 
     init(executableURL: URL? = nil, clientVersion: String = CodexAppServerClient.version(),
          diagnostics: DiagnosticRecording = NoopDiagnosticRecorder(),
-         diagnosticSource: DiagnosticConnectionSource = .business) {
+         diagnosticSource: DiagnosticConnectionSource = .business,
+         requestTimeout: TimeInterval = 30) {
+        precondition(requestTimeout.isFinite && requestTimeout > 0)
+        self.requestTimeout = requestTimeout
         self.executableURL = executableURL
         self.clientVersion = clientVersion
         self.diagnostics = diagnostics
@@ -131,33 +146,26 @@ final class CodexAppServerClient: AccountUsageClient {
     }
 
     func readAccountIdentity(completion: @escaping (Result<String?, Error>) -> Void) {
-        request(method: "account/read", params: ["refreshToken": false]) { result in
-            completion(result.flatMap { value in
-                guard let response = value as? JSONDictionary else {
-                    return .failure(CodexAppServerError.malformedResponse)
-                }
-                guard let account = response["account"] as? JSONDictionary else {
-                    return .success(nil)
-                }
-                // Account metadata only; never request, persist or log access tokens.
-                guard let data = try? JSONSerialization.data(withJSONObject: account, options: .sortedKeys),
-                      let identity = String(data: data, encoding: .utf8) else {
-                    return .failure(CodexAppServerError.malformedResponse)
-                }
-                return .success(identity)
-            })
-        }
+        request(method: "account/read", params: ["refreshToken": false], decode: { value in
+            guard let response = value as? JSONDictionary else { throw CodexAppServerError.malformedResponse }
+            guard let account = response["account"] as? JSONDictionary else { return nil }
+            // Account metadata only; never request, persist or log access tokens.
+            let data = try JSONSerialization.data(withJSONObject: account, options: .sortedKeys)
+            return String(decoding: data, as: UTF8.self)
+        }, completion: completion)
     }
 
     func readTokenUsage(completion: @escaping (Result<AccountTokenUsageResponse, Error>) -> Void) {
-        request(method: "account/usage/read", params: nil) { result in
-            completion(result.flatMap { value in
-                Result {
-                    let data = try JSONSerialization.data(withJSONObject: value)
-                    return try JSONDecoder().decode(AccountTokenUsageResponse.self, from: data)
-                }
-            })
-        }
+        request(method: "account/usage/read", params: nil, decode: Self.decodeResponse, completion: completion)
+    }
+
+    func readRateLimits(completion: @escaping (Result<GetAccountRateLimitsResponse, Error>) -> Void) {
+        request(method: "account/rateLimits/read", params: nil, decode: Self.decodeResponse, completion: completion)
+    }
+
+    private static func decodeResponse<T: Decodable>(_ value: Any) throws -> T {
+        guard JSONSerialization.isValidJSONObject(value) else { throw CodexAppServerError.malformedResponse }
+        return try JSONDecoder().decode(T.self, from: JSONSerialization.data(withJSONObject: value))
     }
 
     func start(completion: @escaping (Result<Void, Error>) -> Void) {
@@ -221,12 +229,14 @@ final class CodexAppServerClient: AccountUsageClient {
         process?.terminationHandler = nil
         outputPipe?.fileHandleForReading.readabilityHandler = nil
         errorPipe?.fileHandleForReading.readabilityHandler = nil
-        try? inputPipe?.fileHandleForWriting.close()
+        writer?.close(flags: .stop)
+        writer = nil
+        pendingWrites.removeAll()
+        consecutiveTimeouts = 0
         // Release read handles with their pipes. An in-flight readability callback
         // retains its handle until it finishes; do not close it underneath the read.
         if process?.isRunning == true { process?.terminate() }
         process = nil
-        inputPipe = nil
         outputPipe = nil
         errorPipe = nil
         outputBuffer.reset()
@@ -239,26 +249,6 @@ final class CodexAppServerClient: AccountUsageClient {
         let completions = startCompletions
         startCompletions.removeAll()
         for completion in completions { DispatchQueue.main.async { completion(result) } }
-    }
-
-    func readRateLimits(completion: @escaping (Result<GetAccountRateLimitsResponse, Error>) -> Void) {
-        request(method: "account/rateLimits/read", params: nil) { result in
-            switch result {
-            case .success(let value):
-                do {
-                    guard JSONSerialization.isValidJSONObject(value) else {
-                        throw CodexAppServerError.malformedResponse
-                    }
-                    let data = try JSONSerialization.data(withJSONObject: value)
-                    let response = try JSONDecoder().decode(GetAccountRateLimitsResponse.self, from: data)
-                    completion(.success(response))
-                } catch {
-                    completion(.failure(error))
-                }
-            case .failure(let error):
-                completion(.failure(error))
-            }
-        }
     }
 
     private func launchProcess() throws {
@@ -315,11 +305,20 @@ final class CodexAppServerClient: AccountUsageClient {
             }
         }
 
+        let handle = inputPipe.fileHandleForWriting
+        // A closed child stdin must fail this stream without signaling the HUD.
+        guard fcntl(handle.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
+            throw CodexAppServerError.processUnavailable
+        }
         try process.run()
         recordConnection(.start)
 
         self.process = process
-        self.inputPipe = inputPipe
+        // DispatchIO serializes complete frames away from the state/deadline queue.
+        // Close only after outstanding operations have relinquished the descriptor.
+        writer = DispatchIO(type: .stream, fileDescriptor: handle.fileDescriptor, queue: queue) { _ in
+            try? handle.close()
+        }
         self.outputPipe = outputPipe
         self.errorPipe = errorPipe
     }
@@ -340,68 +339,67 @@ final class CodexAppServerClient: AccountUsageClient {
             "capabilities": capabilities
         ]
 
-        request(method: "initialize", params: params) { result in
-            DispatchQueue.main.async {
-                switch result {
-                case .success:
-                    completion(.success(()))
-                case .failure(let error):
-                    completion(.failure(error))
-                }
+        send(method: "initialize", params: params) { completion($0.map { _ in () }) }
+    }
+
+    private func request<T>(method: String, params: Any?, decode: @escaping (Any) throws -> T,
+                            completion: @escaping (Result<T, Error>) -> Void) {
+        queue.async {
+            self.send(method: method, params: params) { result in
+                let decoded = Result { try decode(result.get()) }
+                DispatchQueue.main.async { completion(decoded) }
             }
         }
     }
 
-    private func request(method: String, params: Any?, completion: @escaping (Result<Any, Error>) -> Void) {
-        queue.async { [self] in
-            let kind = Self.requestKind(method)
-            let startedAt = ProcessInfo.processInfo.systemUptime
-            let revision = self.connectionGeneration
-            guard let writer = self.inputPipe?.fileHandleForWriting, self.process?.isRunning == true else {
-                self.recordRequest(kind, result: .unavailable, revision: revision, startedAt: startedAt)
-                DispatchQueue.main.async {
-                    completion(.failure(CodexAppServerError.processUnavailable))
-                }
-                return
-            }
+    private func send(method: String, params: Any?, completion: @escaping (Result<Any, Error>) -> Void) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        let kind = Self.requestKind(method)
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        let revision = connectionGeneration
+        guard let writer, process?.isRunning == true else {
+            recordRequest(kind, result: .unavailable, revision: revision, startedAt: startedAt)
+            completion(.failure(CodexAppServerError.processUnavailable))
+            return
+        }
 
-            let requestId = self.nextRequestId
-            self.nextRequestId += 1
-            self.pendingResponses[requestId] = { [weak self] result in
-                let classification: DiagnosticResult
-                switch result {
-                case .success: classification = .success
-                case .failure(let error): classification = Self.diagnosticResult(for: error)
-                }
-                self?.recordRequest(kind, result: classification, revision: revision, startedAt: startedAt)
-                DispatchQueue.main.async {
-                    completion(result)
-                }
+        let requestId = nextRequestId
+        nextRequestId += 1
+        pendingResponses[requestId] = { [weak self] result in
+            let classification: DiagnosticResult
+            switch result {
+            case .success: classification = .success
+            case .failure(let error): classification = Self.diagnosticResult(for: error)
             }
-            self.queue.asyncAfter(deadline: .now() + 30) { [weak self] in
-                self?.pendingResponses.removeValue(forKey: requestId)?(.failure(CodexAppServerError.requestTimedOut))
+            self?.recordRequest(kind, result: classification, revision: revision, startedAt: startedAt)
+            completion(result)
+        }
+        queue.asyncAfter(deadline: .now() + requestTimeout) { [weak self] in
+            guard let self, let callback = self.pendingResponses.removeValue(forKey: requestId) else { return }
+            callback(.failure(CodexAppServerError.requestTimedOut))
+            self.consecutiveTimeouts += 1
+            // A partially written frame cannot safely be skipped on a byte stream.
+            if self.pendingWrites.contains(requestId) || self.consecutiveTimeouts >= 2 {
+                self.closeConnection(CodexAppServerError.requestTimedOut, notify: true)
             }
+        }
 
-            var payload: JSONDictionary = [
-                "id": requestId,
-                "method": method
-            ]
-            if let params {
-                payload["params"] = params
-            }
-
-            do {
-                let data = try JSONSerialization.data(withJSONObject: payload)
-                var framed = data
-                framed.append(0x0A)
-                writer.write(framed)
-            } catch {
-                self.pendingResponses.removeValue(forKey: requestId)
-                self.recordRequest(kind, result: Self.diagnosticResult(for: error), revision: revision, startedAt: startedAt)
-                DispatchQueue.main.async {
-                    completion(.failure(error))
+        var payload: JSONDictionary = ["id": requestId, "method": method]
+        if let params { payload["params"] = params }
+        do {
+            var frame = try JSONSerialization.data(withJSONObject: payload)
+            frame.append(0x0A)
+            let data = frame.withUnsafeBytes { DispatchData(bytes: $0) }
+            pendingWrites.insert(requestId)
+            writer.write(offset: 0, data: data, queue: queue) { [weak self] done, _, error in
+                guard let self, self.connectionGeneration == revision, done || error != 0 else { return }
+                self.pendingWrites.remove(requestId)
+                if error != 0 {
+                    self.closeConnection(CodexAppServerError.processUnavailable, notify: true)
                 }
             }
+        } catch {
+            pendingResponses.removeValue(forKey: requestId)?(.failure(error))
         }
     }
 
@@ -423,12 +421,10 @@ final class CodexAppServerClient: AccountUsageClient {
 
         if let method = message["method"] as? String {
             if method == "account/updated" || method == "account/login/completed" {
-                DispatchQueue.main.async { self.onAccountUpdated?() }
+                if let handler = accountUpdatedHandler { DispatchQueue.main.async { handler() } }
             }
             if method == "account/rateLimits/updated" {
-                DispatchQueue.main.async {
-                    self.onRateLimitsUpdated?()
-                }
+                if let handler = rateLimitsUpdatedHandler { DispatchQueue.main.async { handler() } }
             }
             return
         }
@@ -441,6 +437,7 @@ final class CodexAppServerClient: AccountUsageClient {
             return
         }
 
+        consecutiveTimeouts = 0
         if let error = message["error"] as? JSONDictionary {
             let message = error["message"] as? String ?? "Codex app-server returned an error."
             completion(.failure(CodexAppServerError.serverError(message)))

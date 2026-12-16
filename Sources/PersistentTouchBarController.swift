@@ -5,17 +5,25 @@ final class PersistentTouchBarController: NSObject, NSTouchBarDelegate {
     private static let enabledKey = "persistentTouchBarEnabled"
     private static let limitsIdentifier = NSTouchBarItem.Identifier("io.github.zz-zed.GPTTouchBarHUD.persistent.limits")
 
-    private let presenter: SystemTouchBarPresenting
+    private let hardware: TouchBarHardware
+    private let injectedPresenter: SystemTouchBarPresenting?
+    private lazy var presenter = injectedPresenter ?? SystemTouchBarPresenter(diagnostics: diagnostics)
+    private var interfaceFailed = false
     private let diagnostics: DiagnosticRecording
     private let taskTrace: DiagnosticTaskDisplayObserver
-    private var lastPresentationObservation: DiagnosticDisplayReason?
+    private(set) var activity = TouchBarActivity()
+    private var recordingState = DiagnosticTaskTraceState.disabled
+    private var recordingStart = ProcessInfo.processInfo.systemUptime
+    private var pendingReport: DispatchWorkItem?
+    private var hasUnreportedActivity = false
     private let defaults: UserDefaults
     private let notifications: NotificationCenter
-    private var observers: [NSObjectProtocol] = []
+    private var activationObserver: NSObjectProtocol?
     private var pendingPresentation: DispatchWorkItem?
+    private let enqueue: (DispatchWorkItem) -> Void
     private var isRunning = false
-    private var isSessionActive = true
-    private var isScreenAwake = true
+    private var blockedReason: DiagnosticDisplayReason?
+    private var lastApplication: pid_t?
     private var hasPresented = false
     private var currentContext = PresentationContext()
     private var currentState = RateLimitDisplayState.initial
@@ -30,105 +38,112 @@ final class PersistentTouchBarController: NSObject, NSTouchBarDelegate {
     }()
 
     private(set) var isEnabled: Bool
-    var isAvailable: Bool { presenter.isAvailable }
+    var isAvailable: Bool {
+        guard hardware == .present, !interfaceFailed else { return false }
+        // Keep the switch operable without loading the private presenter when disabled.
+        guard isEnabled, isRunning, blockedReason == nil else { return true }
+        guard presenter.isAvailable else { interfaceFailed = true; return false }
+        return true
+    }
     var usesSystemPresentation: Bool { isEnabled && isAvailable }
 
     init(
         presenter: SystemTouchBarPresenting? = nil,
+        hardware: TouchBarHardware = .current,
         defaults: UserDefaults = .standard,
         notifications: NotificationCenter = NSWorkspace.shared.notificationCenter,
-        diagnostics: DiagnosticRecording = NoopDiagnosticRecorder()
+        diagnostics: DiagnosticRecording = NoopDiagnosticRecorder(),
+        enqueue: @escaping (DispatchWorkItem) -> Void = { DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: $0) }
     ) {
-        self.presenter = presenter ?? SystemTouchBarPresenter(diagnostics: diagnostics)
+        self.hardware = hardware
+        self.enqueue = enqueue
+        self.injectedPresenter = presenter
         self.diagnostics = diagnostics
         taskTrace = DiagnosticTaskDisplayObserver(diagnostics, surface: .touchBar, consumer: .touchBarPersistent)
         self.defaults = defaults
         self.notifications = notifications
         self.isEnabled = defaults.object(forKey: Self.enabledKey) as? Bool ?? true
         super.init()
-        diagnostics.record(.display(surface: .touchBar, action: .capability,
-                                    result: self.presenter.isAvailable ? .success : .incompatible,
-                                    reason: self.presenter.isAvailable ? nil : .interfaceUnavailable))
     }
 
     func start() {
         guard !isRunning else { return }
         isRunning = true
-        observe(NSWorkspace.didActivateApplicationNotification) { $0.schedulePresentation() }
-        observe(NSWorkspace.sessionDidResignActiveNotification) {
-            $0.isSessionActive = false
-            $0.observePresentation(reason: .sessionInactive)
-            $0.dismiss()
+        activationObserver = notifications.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil, queue: .main) { [weak self] notification in
+            let application = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            self?.schedulePresentation(application: application?.processIdentifier)
         }
-        observe(NSWorkspace.sessionDidBecomeActiveNotification) {
-            $0.isSessionActive = true
-            $0.schedulePresentation()
-        }
-        observe(NSWorkspace.screensDidSleepNotification) {
-            $0.isScreenAwake = false
-            $0.observePresentation(reason: .screenAsleep)
-            $0.dismiss()
-        }
-        observe(NSWorkspace.screensDidWakeNotification) {
-            $0.isScreenAwake = true
-            $0.schedulePresentation()
-        }
-        _ = presentNow()
+        presentNow()
     }
 
     func stop() {
+        guard isRunning else { return }
         isRunning = false
-        observePresentation(reason: .notRunning)
-        dismiss()
-        observers.forEach { notifications.removeObserver($0) }
-        observers.removeAll()
+        dismiss(reason: .notRunning)
+        if let activationObserver { notifications.removeObserver(activationObserver) }
+        activationObserver = nil
+        report()
+    }
+
+    /// The main lifecycle owns all pause reasons, including overlapping lock and sleep.
+    func setBlocked(_ reason: DiagnosticDisplayReason?) {
+        guard blockedReason != reason else { return }
+        blockedReason = reason
+        if let reason { dismiss(reason: reason) }
+        else if isRunning { schedulePresentation() }
     }
 
     func setEnabled(_ enabled: Bool) {
+        guard isEnabled != enabled else { return }
         isEnabled = enabled
         diagnostics.record(.display(surface: .touchBar, action: .mode, mode: enabled ? .touchBar : .disabled))
         defaults.set(enabled, forKey: Self.enabledKey)
-        if enabled {
-            _ = presentNow()
-        } else {
-            observePresentation(reason: .disabled)
-            dismiss()
-        }
+        if enabled { presentNow() }
+        else { dismiss(reason: .disabled) }
     }
 
-    /// Returns whether system presentation owns the request, even while suspended.
-    /// The HUD must not steal keyboard focus just because the screen is asleep.
+    private var rejection: DiagnosticDisplayReason? {
+        if let blockedReason { return blockedReason }
+        guard isRunning else { return .notRunning }
+        guard isEnabled else { return .disabled }
+        guard hardware == .present else { return hardware == .absent ? .noHardware : .unknownHardware }
+        return isAvailable ? nil : .interfaceUnavailable
+    }
+
+    /// Suspended clicks must not request focus through the responder chain.
     @discardableResult
     func presentNow() -> Bool {
-        guard isRunning, usesSystemPresentation else {
-            observePresentation(reason: !isRunning ? .notRunning : (!isEnabled ? .disabled : .interfaceUnavailable))
-            return false
-        }
-        guard isSessionActive, isScreenAwake else {
-            observePresentation(reason: !isSessionActive ? .sessionInactive : .screenAsleep)
-            return true
-        }
-        pendingPresentation?.cancel()
-        pendingPresentation = nil
-        observePresentation(reason: nil)
-        presenter.present(quotaBar)
+        count { $0.triggers += 1 }
+        cancelPending()
+        return submit(application: NSWorkspace.shared.frontmostApplication?.processIdentifier)
+    }
+
+    private func submit(application: pid_t?) -> Bool {
+        if let rejection { skip(rejection); return blockedReason != nil }
+        limitsView?.update(with: currentState, context: currentContext)
+        limitsView?.updateMessages(forecastIndicator)
+        limitsView?.setSuspended(false)
+        lastApplication = application
         hasPresented = true
+        count { $0.calls += 1 }
+        presenter.present(quotaBar)
         return true
     }
 
     func update(with state: RateLimitDisplayState, context: PresentationContext = PresentationContext()) {
         currentContext = context
         currentState = state
-        if limitsView == nil {
+        if limitsView == nil || !hasPresented {
             taskTrace.record(state, action: .skipped,
-                reason: !isEnabled ? .disabled : (!isAvailable ? .noInterface : (!isScreenAwake ? .sleeping : .notLoaded)))
+                reason: !isEnabled ? .disabled : (!isAvailable ? .noInterface : (blockedReason != nil ? .sleeping : .notLoaded)))
         }
         if limitsView == nil { TaskPresentationTrace.record(state, surface: .touchBar, action: .notLoaded) }
-        limitsView?.update(with: state, context: context)
+        if hasPresented { limitsView?.update(with: state, context: context) }
     }
     func updateMessages(_ presentation: ForecastIndicatorPresentation) {
         forecastIndicator = presentation
-        limitsView?.updateMessages(presentation)
+        if hasPresented { limitsView?.updateMessages(presentation) }
     }
     func updateMessages(forecastCount: Int?, available: Bool) {
         updateMessages(ForecastIndicatorPresentation(count: forecastCount, available: available))
@@ -143,46 +158,86 @@ final class PersistentTouchBarController: NSObject, NSTouchBarDelegate {
         limitsView = view
         let item = NSCustomTouchBarItem(identifier: identifier)
         item.view = view
+        view.setSuspended(!hasPresented)
         view.observeVisibility(of: item)
         return item
     }
 
-    private func observe(_ name: Notification.Name, action: @escaping (PersistentTouchBarController) -> Void) {
-        observers.append(notifications.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-            guard let self = self else { return }
-            action(self)
-        })
-    }
-
-    private func schedulePresentation() {
-        pendingPresentation?.cancel()
-        guard isRunning, usesSystemPresentation, isSessionActive, isScreenAwake else { return }
+    func schedulePresentation(application: pid_t? = nil) {
+        count { $0.triggers += 1 }
+        if let rejection { skip(rejection); return }
+        if let application, application == lastApplication, hasPresented, pendingPresentation == nil {
+            count { $0.merged += 1 }
+            return
+        }
+        cancelPending()
         // Let the newly active app finish updating its responder chain first.
-        let work = DispatchWorkItem { [weak self] in self?.presentNow() }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingPresentation = nil
+            _ = self.submit(application: application ?? NSWorkspace.shared.frontmostApplication?.processIdentifier)
+        }
         pendingPresentation = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
+        enqueue(work)
     }
 
-    private func observePresentation(reason: DiagnosticDisplayReason?) {
-        // Application-activation requests repeat frequently; record only changed outcomes.
-        guard reason != lastPresentationObservation || (!hasPresented && reason == nil) else { return }
-        lastPresentationObservation = reason
-        diagnostics.record(.display(surface: .touchBar, action: reason == nil ? .request : .skipped,
-                                    result: reason == nil ? .success : .skipped, reason: reason))
+    private func cancelPending(reason: DiagnosticDisplayReason? = nil) {
+        guard let pendingPresentation else { return }
+        pendingPresentation.cancel()
+        self.pendingPresentation = nil
+        if let reason { skip(reason) } else { count { $0.merged += 1 } }
     }
 
-    private func dismiss() {
-        pendingPresentation?.cancel()
-        pendingPresentation = nil
-        if hasPresented {
-            diagnostics.record(.display(surface: .touchBar, action: .hide))
-            presenter.dismiss(quotaBar)
-            hasPresented = false
+    private func dismiss(reason: DiagnosticDisplayReason) {
+        cancelPending(reason: reason)
+        limitsView?.setSuspended(true)
+        guard hasPresented else { return }
+        hasPresented = false
+        lastApplication = nil
+        count { $0.dismissals += 1 }
+        presenter.dismiss(quotaBar)
+    }
+
+    private func skip(_ reason: DiagnosticDisplayReason) {
+        count {
+            $0.skipped += 1
+            $0.lastSkip = reason
+            $0.lastSkipMilliseconds = $0.elapsedMilliseconds
         }
     }
 
+    private func count(_ update: (inout TouchBarActivity) -> Void) {
+        let gate = diagnostics.taskTraceState
+        let now = ProcessInfo.processInfo.systemUptime
+        if gate != recordingState {
+            recordingState = gate
+            recordingStart = now
+            activity = TouchBarActivity()
+            hasUnreportedActivity = false
+            pendingReport?.cancel()
+            pendingReport = nil
+        }
+        guard gate.enabled else { return }
+        activity.elapsedMilliseconds = UInt64(max(0, now - recordingStart) * 1000)
+        update(&activity)
+        hasUnreportedActivity = true
+        guard pendingReport == nil else { return }
+        let report = DispatchWorkItem { [weak self] in self?.report() }
+        pendingReport = report
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: report)
+    }
+
+    private func report() {
+        pendingReport?.cancel()
+        pendingReport = nil
+        guard hasUnreportedActivity, recordingState == diagnostics.taskTraceState else { return }
+        hasUnreportedActivity = false
+        diagnostics.record(.touchBarActivity(activity), expectedGeneration: recordingState.generation)
+    }
+
     deinit {
+        pendingReport?.cancel()
         pendingPresentation?.cancel()
-        observers.forEach { notifications.removeObserver($0) }
+        if let activationObserver { notifications.removeObserver(activationObserver) }
     }
 }

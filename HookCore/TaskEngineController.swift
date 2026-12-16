@@ -30,6 +30,24 @@ private final class TaskWorkGate {
     }
 }
 
+/// Keep the fast path only while the worker can consume more data. Quiet
+/// inventories still discover new work within four seconds without Hook hints.
+struct TaskPollSchedule {
+    private var stalled = 0
+    private var idle = 0
+
+    mutating func next(hasBacklog: Bool, progressed: Bool, active: Bool) -> TimeInterval {
+        if hasBacklog {
+            idle = 0
+            stalled = progressed ? 0 : min(stalled + 1, 5)
+            return min(1, 0.05 * Double(1 << stalled))
+        }
+        stalled = 0
+        idle = progressed || active ? 0 : min(idle + 1, 10)
+        return idle >= 10 ? 4 : (idle >= 5 ? 2 : 1)
+    }
+}
+
 /// Shared production runtime for ordinary logs and optional Hook discovery hints.
 /// Public controls and callbacks are main-thread owned. SQLite, parsing, checkpoints,
 /// socket handling, and engine mutation are confined to one utility queue.
@@ -93,13 +111,18 @@ public final class TaskEngineController {
         precondition(Thread.isMainThread)
         desiredEnabled = false
         _ = gate.advance() // Invalidates in-progress reads and main-queue deliveries immediately.
-        queue.async { [weak self] in
-            guard let self else { return }
+        queue.async { [self] in
             let wasEnabled = self.enabled
             self.enabled = false; self.cancelWork()
             if wasEnabled { self.engine.stop(now: Date()) }
         }
     }
+    /// Always called on the serial worker after already requested stop saves.
+    /// The application's termination deadline bounds the wait independently.
+    public static func afterPendingStops(_ completion: @escaping () -> Void) {
+        workerQueue.async { completion() }
+    }
+
     public func suspend() { change(.sleep, paused: true) }
     public func hostUnavailable() { change(.hostUnavailable, paused: true) }
     public func resume() { change(.resume, paused: false) }
@@ -108,8 +131,11 @@ public final class TaskEngineController {
         precondition(Thread.isMainThread)
         guard desiredEnabled else { return }
         let current = gate.advance()
-        queue.async { [weak self] in
-            guard let self, self.gate.accepts(current) else { return }
+        let occurredAt = Date()
+        queue.async { [self] in
+            // A stop or resume can invalidate callbacks before a queued pause runs.
+            // Still flush that boundary in order, especially the host-loss recovery floor.
+            guard paused || self.gate.accepts(current) else { return }
             if !self.enabled {
                 // A lifecycle event may supersede start before it reaches the worker.
                 self.engine = self.makeEngine(); self.enabled = true
@@ -119,7 +145,7 @@ public final class TaskEngineController {
             }
             self.scheduled?.cancel(); self.scheduled = nil
             self.token = current; self.paused = paused
-            self.engine.reconcile(now: Date(), generation: current, reason: reason)
+            self.engine.reconcile(now: occurredAt, generation: current, reason: reason)
             self.poll()
         }
     }
@@ -201,7 +227,7 @@ public final class TaskEngineController {
                 self.onDiagnosticSnapshot?(snapshot.sequence, snapshot.generation)
             }
         }
-        if !paused { schedule(after: snapshot.hasBacklog ? 0.05 : 1.0) }
+        if !paused { schedule(after: engine.nextPollDelay) }
     }
     deinit {
         _ = gate.advance()

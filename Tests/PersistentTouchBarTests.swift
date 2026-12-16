@@ -6,6 +6,14 @@ private final class MemoryDefaults: UserDefaults {
     override func set(_ value: Any?, forKey defaultName: String) { values[defaultName] = value }
 }
 
+private final class TouchBarRecorder: DiagnosticRecording {
+    var taskTraceState = DiagnosticTaskTraceState(enabled: true, generation: 1, sessionID: UUID())
+    var reports: [TouchBarActivity] = []
+    func record(_ event: DiagnosticEvent) {
+        if case .touchBarActivity(let activity) = event { reports.append(activity) }
+    }
+}
+
 private final class RecordingPresenter: SystemTouchBarPresenting {
     var isAvailable = true
     var presentations: [NSTouchBar] = []
@@ -38,8 +46,9 @@ enum PersistentTouchBarTests {
         let defaults = MemoryDefaults()
         let notifications = NotificationCenter()
         let presenter = RecordingPresenter()
+        let recorder = TouchBarRecorder()
         let controller = PersistentTouchBarController(
-            presenter: presenter, defaults: defaults, notifications: notifications
+            presenter: presenter, hardware: .present, defaults: defaults, notifications: notifications, diagnostics: recorder
         )
         check(controller.isEnabled, "New installs default to persistent mode")
         check(!controller.presentNow(), "No presentation before the host starts")
@@ -64,22 +73,24 @@ enum PersistentTouchBarTests {
         check(presenter.dismissals.count == 1 && presenter.dismissals[0] === bar, "Disabling releases the system bar")
         check(!controller.presentNow(), "Disabled mode falls back to focused-window behavior")
         let reloaded = PersistentTouchBarController(
-            presenter: presenter, defaults: defaults, notifications: NotificationCenter()
+            presenter: presenter, hardware: .present, defaults: defaults, notifications: NotificationCenter()
         )
         check(!reloaded.isEnabled, "The setting survives controller recreation")
+        reloaded.start()
+        check(!reloaded.presentNow(), "Compatibility mode still uses the focused responder after restart")
+        reloaded.stop()
         notifications.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
         drainEvents()
         check(presenter.presentations.count == 2, "Disabled mode remains disabled after switching apps")
 
         controller.setEnabled(true)
         check(presenter.presentations.count == 3, "Re-enabling presents immediately")
-        notifications.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
-        notifications.post(name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
-        notifications.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        controller.setBlocked(.screenAsleep)
+        controller.setBlocked(.sessionInactive)
         drainEvents()
         check(presenter.presentations.count == 3, "Screen wake does not override an inactive session")
         check(controller.presentNow(), "A suspended persistent request does not trigger focus fallback")
-        notifications.post(name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+        controller.setBlocked(nil)
         drainEvents()
         check(presenter.presentations.count == 4, "Returning to the active session restores the bar")
 
@@ -199,20 +210,64 @@ enum PersistentTouchBarTests {
         controller.stop()
         check(presenter.dismissals.count == 3, "Stopping is idempotent")
 
+        let counts = controller.activity
+        check(counts.calls == presenter.presentations.count && counts.dismissals == presenter.dismissals.count,
+              "Diagnostic call totals match the presenter")
+        check(counts.triggers == counts.calls + counts.merged + counts.skipped && counts.merged >= 3
+              && counts.lastSkip == .notRunning && counts.lastSkipMilliseconds != nil,
+              "Each completed request is counted once with relative skip timing")
+        check(recorder.reports == [counts], "Burst counters flush once on stop")
+        recorder.taskTraceState = .disabled
+        controller.start(); controller.stop()
+        check(recorder.reports.count == 1 && controller.activity == TouchBarActivity(), "Recording can be disabled")
+
+        for hardware in [TouchBarHardware.absent, .unknown] {
+            let probe = RecordingPresenter()
+            let device = PersistentTouchBarController(presenter: probe, hardware: hardware, defaults: defaults, notifications: NotificationCenter())
+            device.start()
+            check(!device.presentNow() && device.isEnabled && !device.isAvailable, "Unconfirmed hardware preserves the preference")
+            device.schedulePresentation(application: 1)
+            device.setBlocked(.sleeping); device.setBlocked(nil)
+            device.stop()
+            check(probe.presentations.isEmpty && probe.dismissals.isEmpty, "No private calls without confirmed hardware")
+        }
+        let resumed = RecordingPresenter()
+        let device = PersistentTouchBarController(presenter: resumed, hardware: .present, defaults: defaults, notifications: NotificationCenter())
+        device.setBlocked(.screenLocked)
+        device.start()
+        check(device.presentNow() && resumed.presentations.isEmpty, "Suspended startup cannot present or take focus")
+        device.setBlocked(nil)
+        device.schedulePresentation(application: 1)
+        drainEvents()
+        device.schedulePresentation(application: 1)
+        drainEvents()
+        check(resumed.presentations.count == 1, "Duplicate stable activation after a wake is suppressed")
+        device.schedulePresentation(application: 2)
+        drainEvents()
+        check(resumed.presentations.count == 2, "A distinct activation still restores the bar")
+        device.schedulePresentation(application: 3)
+        device.setBlocked(.sleeping)
+        drainEvents()
+        check(resumed.presentations.count == 2 && resumed.dismissals.count == 1, "Suspension cancels queued work")
+        device.stop()
+
         let unavailablePresenter = RecordingPresenter()
         unavailablePresenter.isAvailable = false
         let unsupported = PersistentTouchBarController(
-            presenter: unavailablePresenter, defaults: MemoryDefaults(), notifications: NotificationCenter()
+            presenter: unavailablePresenter, hardware: .present, defaults: MemoryDefaults(), notifications: NotificationCenter()
         )
         unsupported.start()
         check(!unsupported.presentNow(), "Missing private API permits public API fallback")
         check(unavailablePresenter.presentations.isEmpty, "No private call on unsupported systems")
+        unavailablePresenter.isAvailable = true
+        check(!unsupported.presentNow() && unavailablePresenter.presentations.isEmpty, "An incompatible interface remains gated")
         unsupported.stop()
 
         let systemPresenter = SystemTouchBarPresenter()
         print("PASS: \(checks) Touch Bar lifecycle, preference, data and focus checks")
         print("System-modal API signatures available: \(systemPresenter.isAvailable)")
         if CommandLine.arguments.contains("--smoke-system") {
+            check(TouchBarHardware.current == .present, "Real smoke check requires confirmed Touch Bar hardware")
             check(systemPresenter.isAvailable, "System-modal APIs must exist for the smoke check")
             let smoke = PersistentTouchBarController(
                 presenter: systemPresenter, defaults: MemoryDefaults(), notifications: NotificationCenter()

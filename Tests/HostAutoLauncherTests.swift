@@ -17,6 +17,7 @@ private final class FakeLaunchctl {
     var bootoutFails = false
     var bootstrapFails = false
     var printFails = false
+    var registration = "loaded"
 
     func run(_ arguments: [String]) throws -> HostLaunchctlResult {
         calls.append(arguments)
@@ -29,7 +30,7 @@ private final class FakeLaunchctl {
         case "print":
             if printFails { return HostLaunchctlResult(status: 5, output: "Permission denied") }
             return loaded.contains(target)
-                ? HostLaunchctlResult(status: 0, output: "loaded")
+                ? HostLaunchctlResult(status: 0, output: registration)
                 : HostLaunchctlResult(status: 113, output: "Could not find service")
         case "bootstrap":
             if bootstrapFails { return HostLaunchctlResult(status: 5, output: "Input/output error") }
@@ -124,6 +125,30 @@ enum HostAutoLauncherTests {
         let plist = try PropertyListSerialization.propertyList(from: Data(contentsOf: fixture.currentPlist), options: [], format: nil) as! [String: Any]
         let arguments = plist["ProgramArguments"] as! [String]
         check(arguments[2] == fixture.appURL.path, "Plist round trips paths containing ampersands and spaces")
+        check(plist["StartInterval"] as? Int == 10, "Default launcher checks every ten seconds")
+        fixture.launchctl.registration = """
+        path = \(fixture.currentPlist.path)
+        arguments = {
+            \(arguments[0])
+            \(arguments[1])
+            \(arguments[2])
+        }
+        run interval = 10 seconds
+        """
+        fixture.launchctl.calls.removeAll()
+        try fixture.manager.installOrUpdate().get()
+        check(fixture.launchctl.calls == [["print", fixture.target]], "Verified unchanged registration needs no launchd mutation")
+        fixture.launchctl.registration = "stale path"
+        try fixture.manager.installOrUpdate().get()
+        check(fixture.launchctl.calls.contains { $0.first == "bootstrap" }, "Changed loaded arguments trigger repair")
+        fixture.launchctl.loaded.removeAll()
+        try fixture.manager.installOrUpdate().get()
+        check(fixture.launchctl.loaded.contains(fixture.target), "An unchanged file does not hide a missing service")
+        fixture.launchctl.printFails = true
+        fixture.launchctl.calls.removeAll()
+        check(failed(fixture.manager.installOrUpdate()) && fixture.launchctl.calls.count == 1,
+              "An unreadable service is not unloaded")
+        fixture.launchctl.printFails = false
         try fixture.manager.setEnabled(false).get()
         check(!fixture.manager.preferences.isEnabled, "Successful disable saves the opt-out")
         check(!fixture.launchctl.loaded.contains(fixture.target), "Disable removes the running registration")
@@ -228,9 +253,13 @@ enum HostAutoLauncherTests {
         case "$1" in
           defaults) [[ "$HUD_TEST_PREFERENCE" == missing ]] && exit 1; print -r -- "$HUD_TEST_PREFERENCE" ;;
           pgrep)
-            case "$3" in
-              Codex|ChatGPT|GPT) [[ "$HUD_TEST_HOST" == running ]] ;;
-              *) [[ "$HUD_TEST_APP" == running ]] ;;
+            case "$5" in
+              '(Codex|ChatGPT|GPT)')
+                [[ "$HUD_TEST_HOST" == error ]] && exit 2
+                [[ "$HUD_TEST_HOST" == running ]] || exit 1
+                print -r -- "$HUD_TEST_HOST_PID" ;;
+              '(GPTTouchBarHUD|TouchBarCodexToken)') [[ "$HUD_TEST_APP" == running ]] ;;
+              *) exit 2 ;;
             esac ;;
           open) print -r -- "$2" > "$HUD_TEST_OPENED" ;;
         esac
@@ -239,6 +268,7 @@ enum HostAutoLauncherTests {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stub.path)
         let source = try String(contentsOf: sourceURL, encoding: .utf8)
         let isolated = source
+            .replacingOccurrences(of: "now=$EPOCHSECONDS", with: "now=$HUD_TEST_CLOCK")
             .replacingOccurrences(of: "$HOME/Library", with: "\(fixture.root.path)/Library")
             .replacingOccurrences(of: "/usr/bin/defaults", with: "\"\(stub.path)\" defaults")
             .replacingOccurrences(of: "/usr/bin/pgrep", with: "\"\(stub.path)\" pgrep")
@@ -247,7 +277,8 @@ enum HostAutoLauncherTests {
         let lock = fixture.root.appendingPathComponent("Library/Application Support/GPT TouchBar HUD/manual-quit.lock")
         let legacyLock = fixture.root.appendingPathComponent("Library/Application Support/TouchBarCodexToken/manual-quit.lock")
 
-        func run(preference: String, host: String = "running", app: String = "stopped") throws {
+        let retry = lock.deletingLastPathComponent().appendingPathComponent("auto-launch.retry")
+        func run(preference: String, host: String = "running", app: String = "stopped", now: Int = 1000, pid: Int = 123) throws {
             if FileManager.default.fileExists(atPath: opened.path) { try FileManager.default.removeItem(at: opened) }
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/bin/zsh")
@@ -255,6 +286,8 @@ enum HostAutoLauncherTests {
             var environment = ProcessInfo.processInfo.environment
             environment["HUD_TEST_PREFERENCE"] = preference
             environment["HUD_TEST_HOST"] = host
+            environment["HUD_TEST_CLOCK"] = String(now)
+            environment["HUD_TEST_HOST_PID"] = String(pid)
             environment["HUD_TEST_APP"] = app
             environment["HUD_TEST_OPENED"] = opened.path
             process.environment = environment
@@ -265,6 +298,16 @@ enum HostAutoLauncherTests {
 
         try run(preference: "missing")
         check(FileManager.default.fileExists(atPath: opened.path), "Missing preference preserves default launch")
+        var now = 1000
+        for delay in [10, 20, 40, 80, 160, 300, 300] {
+            try run(preference: "1", now: now + delay - 1)
+            check(!FileManager.default.fileExists(atPath: opened.path), "A repeated early exit waits for its retry deadline")
+            now += delay
+            try run(preference: "1", now: now)
+            check(FileManager.default.fileExists(atPath: opened.path), "An automatic attempt resumes after bounded backoff")
+        }
+        try run(preference: "1", now: now + 1, pid: 456)
+        check(FileManager.default.fileExists(atPath: opened.path), "A new host session does not inherit backoff")
         try run(preference: "0")
         check(!FileManager.default.fileExists(atPath: opened.path), "Saved opt-out blocks a stale launcher")
         try run(preference: "1", app: "running")
@@ -275,7 +318,10 @@ enum HostAutoLauncherTests {
         }
         try run(preference: "1")
         check(!FileManager.default.fileExists(atPath: opened.path), "Manual quit lock suppresses launch within host session")
+        try run(preference: "1", host: "error")
+        check(FileManager.default.fileExists(atPath: lock.path), "An inconclusive scan cannot end the manual quit session")
         try run(preference: "1", host: "stopped")
+        check(!FileManager.default.fileExists(atPath: retry.path), "Final host exit clears retry state")
         check(!FileManager.default.fileExists(atPath: lock.path) && !FileManager.default.fileExists(atPath: legacyLock.path), "Final host exit clears current and legacy quit locks")
         try run(preference: "1")
         check(FileManager.default.fileExists(atPath: opened.path), "Host restart restores auto-launch after manual quit")

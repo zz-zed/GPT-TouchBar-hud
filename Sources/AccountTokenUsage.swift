@@ -61,7 +61,9 @@ final class AccountTokenUsageStore {
     }
 
     func refresh(force: Bool = false) {
+        let revision = generation
         publish() // Re-evaluate yesterday even when the last request failed across midnight.
+        guard revision == generation else { return }
         let tick = uptime()
         let day = AccountTokenUsageResponse.yesterday(now: now(), calendar: calendar())
         let dayChanged = lastDay != day
@@ -71,7 +73,6 @@ final class AccountTokenUsageStore {
         nextCheck = tick + 60
         lastDay = day
         inFlight = true
-        let revision = generation
         client.readAccountIdentity { [weak self] result in
             guard let self, self.generation == revision else { return }
             switch result {
@@ -88,6 +89,7 @@ final class AccountTokenUsageStore {
                     self.identity = account; self.cached = nil; self.updatedAt = nil
                     self.failures = 0; self.errorStatus = nil
                     self.publish()
+                    guard self.generation == revision else { return }
                 }
                 guard force || dayChanged || changed || tick >= self.nextFetch else {
                     self.inFlight = false

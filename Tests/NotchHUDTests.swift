@@ -153,8 +153,12 @@ enum NotchHUDTests {
         check(persistentButton.title.contains("—") && persistentButton.accessibilityLabel() == ResetForecastIndicator.accessibilityLabel(nil),
             "Persistent Touch Bar retains an unknown count through lazy creation")
         persistent.updateMessages(forecastCount: 0, available: true)
-        check(persistentButton.title.contains("0") && persistentButton.accessibilityLabel() == ResetForecastIndicator.accessibilityLabel(0),
-            "A successful empty forecast replaces the persistent unknown indicator with a confirmed zero")
+        check(persistentButton.title.contains("—"), "A hidden persistent item defers forecast rendering")
+        let refreshed = persistent.touchBar(NSTouchBar(), makeItemForIdentifier: item.identifier) as! NSCustomTouchBarItem
+        let visibleButton = descendants(refreshed.view).compactMap { $0 as? NSButton }
+            .first { $0.accessibilityIdentifier() == "touchbar.messages" }!
+        check(visibleButton.title.contains("0") && visibleButton.accessibilityLabel() == ResetForecastIndicator.accessibilityLabel(0),
+            "A successful empty forecast replaces the persistent unknown indicator with a confirmed zero on creation")
     }
     static func main() throws {
         try AppUpdateIntegrationChecks.run()

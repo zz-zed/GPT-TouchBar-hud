@@ -58,7 +58,9 @@ public final class TaskJournalReader {
     public let home: URL
     public let path: URL
     public let expectedSessionID: String?
-    private var resume: JournalCheckpoint?
+    // A forced flush can precede this node's first read. The engine can retain
+    // the previous boundary, but checkpoint() only returns validated state.
+    private(set) var resume: JournalCheckpoint?
     private struct State {
         var identity: JournalFileIdentity
         var generation: UInt64

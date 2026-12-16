@@ -27,6 +27,7 @@ final class TouchBarRateLimitsView: NSView {
     private var forecastIndicator = ForecastIndicatorPresentation()
     private var messageForecastCount: Int? { forecastIndicator.count }
     private var hasRunningTasks = false
+    private var suspended = false
     private var itemVisibility: Bool?
     private var itemVisibilityObservation: NSKeyValueObservation?
     private var windowObserver: NSObjectProtocol?
@@ -94,9 +95,15 @@ final class TouchBarRateLimitsView: NSView {
         updateTaskAnimation()
     }
 
+    func setSuspended(_ value: Bool) {
+        guard suspended != value else { return }
+        suspended = value
+        updateTaskAnimation()
+    }
+
     private func updateTaskAnimation() {
         guard let layer = taskBadge.layer else { return }
-        let shouldAnimate = hasRunningTasks && !isHiddenOrHasHiddenAncestor &&
+        let shouldAnimate = !suspended && hasRunningTasks && !isHiddenOrHasHiddenAncestor &&
             (itemVisibility ?? (window?.occlusionState.contains(.visible) == true)) &&
             !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         guard shouldAnimate else {

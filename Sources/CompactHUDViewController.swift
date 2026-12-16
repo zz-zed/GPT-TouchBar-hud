@@ -9,17 +9,18 @@ final class CompactHUDViewController: NSViewController, NSTouchBarDelegate {
     private let hudView: CompactQuotaHUDView
     private let diagnostics: DiagnosticRecording
     private let taskTrace: DiagnosticTaskDisplayObserver
-    private lazy var touchBarView = TouchBarRateLimitsView(diagnostics: diagnostics, consumer: .touchBarResponder)
+    private var touchBarView: TouchBarRateLimitsView?
+    private var suspended = false
     private var currentContext = PresentationContext()
     private var currentState = RateLimitDisplayState.initial
     private let onRefresh: () -> Void
     private let onClose: () -> Void
     private let onPresentTouchBar: () -> Bool
     var onOpenMessages: (() -> Void)? {
-        didSet { hudView.onOpenMessages = onOpenMessages; touchBarView.onOpenMessages = onOpenTouchBarMessages ?? onOpenMessages }
+        didSet { hudView.onOpenMessages = onOpenMessages; touchBarView?.onOpenMessages = onOpenTouchBarMessages ?? onOpenMessages }
     }
     var onOpenTouchBarMessages: (() -> Void)? {
-        didSet { touchBarView.onOpenMessages = onOpenTouchBarMessages ?? onOpenMessages }
+        didSet { touchBarView?.onOpenMessages = onOpenTouchBarMessages ?? onOpenMessages }
     }
     private var forecastIndicator = ForecastIndicatorPresentation()
     var messageAnchorView: NSView { hudView.messageAnchorView }
@@ -80,8 +81,14 @@ final class CompactHUDViewController: NSViewController, NSTouchBarDelegate {
         switch identifier {
         case TouchBarIdentifiers.limits:
             let item = NSCustomTouchBarItem(identifier: identifier)
-            item.view = touchBarView
-            touchBarView.observeVisibility(of: item)
+            let contents = touchBarView ?? TouchBarRateLimitsView(diagnostics: diagnostics, consumer: .touchBarResponder)
+            touchBarView = contents
+            contents.onOpenMessages = onOpenTouchBarMessages ?? onOpenMessages
+            contents.setSuspended(suspended)
+            contents.update(with: currentState, context: currentContext)
+            contents.updateMessages(forecastIndicator)
+            item.view = contents
+            contents.observeVisibility(of: item)
             return item
         default:
             return nil
@@ -104,7 +111,16 @@ final class CompactHUDViewController: NSViewController, NSTouchBarDelegate {
             taskTrace.record(state, action: .skipped, reason: .hidden)
             TaskPresentationTrace.record(state, surface: .floatingHUD, action: .hidden)
         }
-        touchBarView.update(with: state, context: context)
+        if !suspended { touchBarView?.update(with: state, context: context) }
+    }
+
+    func setSuspended(_ value: Bool) {
+        suspended = value
+        if !value {
+            touchBarView?.update(with: currentState, context: currentContext)
+            touchBarView?.updateMessages(forecastIndicator)
+        }
+        touchBarView?.setSuspended(value)
     }
 
     func prepareToShow() {
@@ -119,7 +135,7 @@ final class CompactHUDViewController: NSViewController, NSTouchBarDelegate {
     func updateMessages(_ presentation: ForecastIndicatorPresentation) {
         forecastIndicator = presentation
         if hudView.window?.isVisible != false { hudView.updateMessages(presentation) }
-        touchBarView.updateMessages(presentation)
+        if !suspended { touchBarView?.updateMessages(presentation) }
     }
     func updateMessages(forecastCount: Int?, available: Bool) {
         updateMessages(ForecastIndicatorPresentation(count: forecastCount, available: available))

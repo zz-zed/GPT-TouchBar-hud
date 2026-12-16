@@ -83,6 +83,10 @@ final class TaskMonitoringCoordinator {
         } else { onUpdate?(Self.legacyUnavailable(.hostUnavailable)) }
     }
     func stop() { if enabled { diagnostics.record(.task(stage: .monitorStopped, mode: experimental ? .hooks : .legacy)) }; generation += 1; enabled = false; currentDiagnosticReference = nil; legacy.stop(); hooks.stop() }
+    /// Completion runs on the task worker and must not touch AppKit.
+    func afterPendingStops(_ completion: @escaping () -> Void) {
+        TaskEngineController.afterPendingStops(completion)
+    }
     func recordDisplaySubmission() {
         guard let batch = currentDiagnosticBatch else { return }
         diagnostics.record(.task(stage: .uiSubmitted, batch: batch, mode: experimental ? .hooks : .legacy))

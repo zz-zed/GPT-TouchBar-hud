@@ -151,7 +151,6 @@ struct StatusMenuTests {
         var now = ISO8601DateFormatter().date(from: "2026-10-15T04:00:00Z")!
         var calendar = Calendar(identifier: .gregorian); calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
         let menu = StatusMenuController(touchBarHardware: .absent, appUpdater: AppUpdater())
-        let touchBar = PersistentTouchBarController()
         let preferencesSuite = "StoppedPreferences." + UUID().uuidString
         let preferencesDefaults = UserDefaults(suiteName: preferencesSuite)!
         preferencesDefaults.set(false, forKey: ResetNewsMonitor.enabledPreferenceKey)
@@ -164,6 +163,10 @@ struct StatusMenuTests {
         preferences.onNeedsDisplayRefresh = { preferenceRefreshes += 1 }
         preferences.stop(); preferences.openPreferences(nil)
         check(preferenceRefreshes == 0, "Stopped preferences reject late window-open requests")
+        let touchBar = PersistentTouchBarController(presenter: LifecycleTouchPresenter(), hardware: .present,
+                                                     defaults: preferencesDefaults, notifications: NotificationCenter())
+        touchBar.start()
+        defer { touchBar.stop() }
         let display = AppDisplayCoordinator(menu: menu, persistentTouchBar: touchBar,
             contextProvider: { PresentationContext(now: now, language: .chinese, calendar: calendar) })
         menu.configureStatusItem()
@@ -182,6 +185,14 @@ struct StatusMenuTests {
         display.receiveQuota(quota)
         let identifier = NSTouchBarItem.Identifier("io.github.zz-zed.GPTTouchBarHUD.persistent.limits")
         let retainedItem = touchBar.touchBar(NSTouchBar(), makeItemForIdentifier: identifier) as! NSCustomTouchBarItem
+        let retainedView = retainedItem.view as! TouchBarRateLimitsView
+        let layouts = retainedView.layoutUpdateCount
+        for _ in 0..<40 {
+            display.receiveQuota(quota)
+            display.receiveNews(news)
+        }
+        check(retainedView.layoutUpdateCount == layouts && display.notchUpdateCount == 0 && summary.layoutUpdateCount == closedLayouts,
+              "Repeated snapshots do not lay out an unchanged Touch Bar, a hidden notch or a closed menu")
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!
         display.receiveNews(news)
         check(text(retainedItem.view).contains("10月15日 04:00") && summary.layoutUpdateCount == closedLayouts,

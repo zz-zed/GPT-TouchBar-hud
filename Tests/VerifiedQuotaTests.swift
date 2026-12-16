@@ -9,6 +9,8 @@ private final class FakeQuotaClient: RateLimitClient {
     var onConnectionClosed: ((Error) -> Void)?
     var startResult: Result<Void, Error> = .success(())
     var starts = 0
+    var stops = 0
+    var identityReads = 0
     var deferStart = false
     var pendingStarts: [(Result<Void, Error>) -> Void] = []
     var quotaReads = 0
@@ -21,8 +23,9 @@ private final class FakeQuotaClient: RateLimitClient {
         starts += 1
         if deferStart { pendingStarts.append(completion) } else { completion(startResult) }
     }
-    func stop() {}
+    func stop() { stops += 1 }
     func readAccountIdentity(completion: @escaping (Result<String?, Error>) -> Void) {
+        identityReads += 1
         completion(identities.isEmpty ? .success(account) : identities.removeFirst())
     }
     func readRateLimits(completion: @escaping (Result<GetAccountRateLimitsResponse, Error>) -> Void) {
@@ -60,7 +63,8 @@ private final class RetryObserver: DiagnosticRecording {
     static func check(_ condition: @autoclosure () -> Bool, _ message: String) {
         precondition(condition(), message); checks += 1
     }
-    static func main() {
+    static func main() throws {
+        if CommandLine.arguments.contains("app-server") { try fixtureServer(); return }
         let client = FakeQuotaClient()
         let reader = VerifiedQuotaReader(client: client)
         var result: Result<VerifiedQuotaSnapshot, Error>?
@@ -111,6 +115,8 @@ private final class RetryObserver: DiagnosticRecording {
         stopped(.success(response(remaining: 1)))
         check(observer.states.count == count && store.verifiedAccountKey == nil, "Stopped request cannot publish or alert")
         testConnectionRecovery()
+        testSuspensionAndTimeouts()
+        testPipeFailures()
         testWindowClassification()
         print("Verified quota checks passed: \(checks)")
     }
@@ -199,6 +205,144 @@ private final class RetryObserver: DiagnosticRecording {
               "Reconnect timer honors the retained crash-loop delay")
         check(crashing.starts == 4, "Crash-loop backoff eventually reconnects")
         backoff.stop()
+    }
+
+    static func testSuspensionAndTimeouts() {
+        let client = FakeQuotaClient()
+        let observer = QuotaObserver()
+        let store = RateLimitStore(client: client, retryDelays: [0.03])
+        store.delegate = observer
+        store.setSuspended(true)
+        store.start(); store.refresh()
+        check(client.starts == 0, "Starting while suspended performs no work")
+        store.setSuspended(false); store.setSuspended(false)
+        check(store.quotaReadCount == 1 && client.quotaReads == 1, "Duplicate wake requests share one refresh")
+        let oldAccountEvent = client.onAccountUpdated
+        let oldQuotaEvent = client.onRateLimitsUpdated
+        client.deferred = true
+        store.refresh()
+        store.setSuspended(true); store.setSuspended(true)
+        let reads = client.identityReads
+        client.pending.removeFirst()(.success(response(remaining: 2)))
+        oldAccountEvent?(); oldQuotaEvent?(); store.refresh()
+        check(client.identityReads == reads && client.stops == 1, "Suspension cancels follow-up reads and stops once")
+        check(observer.states.last?.fiveHour == nil && store.verifiedAccountKey == nil, "Suspension drops prior account data")
+        client.deferred = false
+        client.account = "account-b"
+        client.quota = .success(response(remaining: 64))
+        store.setSuspended(false)
+        oldAccountEvent?(); oldQuotaEvent?()
+        check(observer.states.last?.fiveHour?.remainingPercent == 64 && client.quotaReads == 3,
+              "Old events cannot invalidate the resumed account")
+        client.quota = .failure(CodexAppServerError.requestTimedOut)
+        store.refresh()
+        check(client.stops == 1, "A single endpoint timeout does not restart a responsive process")
+        store.refresh()
+        check(client.stops == 2 && observer.states.last?.fiveHour == nil, "Repeated timeouts close the stale connection")
+        client.quota = .success(response(remaining: 48))
+        spinUntil { store.verifiedAccountKey != nil }
+        check(client.starts == 3 && observer.states.last?.fiveHour?.remainingPercent == 48,
+              "Timeout retry reconnects and verifies the new snapshot")
+        client.onConnectionClosed?(CodexAppServerError.processUnavailable)
+        store.setSuspended(true)
+        spin(0.1)
+        check(client.starts == 3, "Suspension cancels scheduled retries")
+        store.stop(); store.setSuspended(false)
+        check(client.starts == 3, "A wake cannot revive a stopped store")
+    }
+
+    // Run a second copy of this test executable, never an installed host.
+    private static func fixtureServer() throws {
+        var mode = ""
+        while let line = readLine() {
+            let message = try JSONSerialization.jsonObject(with: Data(line.utf8)) as! [String: Any]
+            let id = message["id"] as! Int
+            let method = message["method"] as! String
+            func reply(_ value: [String: Any]) throws {
+                var data = try JSONSerialization.data(withJSONObject: ["id": id, "result": value])
+                data.append(10)
+                try FileHandle.standardOutput.write(contentsOf: data)
+            }
+            if method == "initialize" {
+                let params = message["params"] as! [String: Any]
+                mode = (params["clientInfo"] as! [String: Any])["version"] as! String
+                if mode == "broken" { try FileHandle.standardInput.close() }
+                try reply([:])
+                if mode == "blocked" || mode == "broken" || (mode == "reconnect" && id == 1) {
+                    Thread.sleep(forTimeInterval: 8)
+                    return
+                }
+            } else if method == "account/read" {
+                if mode == "late" && id == 2 { Thread.sleep(forTimeInterval: 0.55) }
+                try reply(["account": ["sequence": id == 2 ? "old" : "current"]])
+            } else if method == "account/rateLimits/read" {
+                try reply(["rateLimits": ["primary": ["usedPercent": 40, "windowDurationMins": 300]]])
+            } else {
+                try reply(["summary": ["lifetimeTokens": 17]])
+            }
+        }
+    }
+
+    static func testPipeFailures() {
+        func makeClient(_ mode: String, timeout: TimeInterval = 0.4) -> CodexAppServerClient {
+            CodexAppServerClient(executableURL: URL(fileURLWithPath: CommandLine.arguments[0]),
+                                 clientVersion: mode, requestTimeout: timeout)
+        }
+        func start(_ client: CodexAppServerClient) {
+            var started = false
+            client.start { if case .success = $0 { started = true } }
+            spinUntil { started }
+        }
+        for shouldStop in [true, false] {
+            let blocked = makeClient("blocked", timeout: shouldStop ? 6 : 0.4)
+            var closes = 0
+            blocked.onConnectionClosed = { _ in closes += 1 }
+            start(blocked)
+            // More than a pipe buffer of frames after a successful handshake.
+            let count = 2200
+            var completions = [Int](repeating: 0, count: count)
+            var completed = 0
+            for index in completions.indices {
+                blocked.readAccountIdentity { result in
+                    guard case .failure = result, Thread.isMainThread else { preconditionFailure("Expected main-thread failure") }
+                    completions[index] += 1
+                    completed += 1
+                }
+            }
+            if shouldStop { blocked.stop() }
+            spinUntil { completed >= count }
+            spin(0.05)
+            check(completions.allSatisfy { $0 == 1 }, "A stalled write never blocks cancellation or duplicates callbacks")
+            check(closes == (shouldStop ? 0 : 1), "Only an automatic deadline reports a connection loss")
+            blocked.stop()
+        }
+        let broken = makeClient("broken")
+        var closed = 0, failed = 0
+        broken.onConnectionClosed = { _ in closed += 1 }
+        start(broken)
+        broken.readAccountIdentity { if case .failure(CodexAppServerError.processUnavailable) = $0 { failed += 1 } }
+        spinUntil { failed == 1 && closed == 1 }
+        broken.stop()
+
+        let late = makeClient("late")
+        start(late)
+        var results: [Result<String?, Error>] = []
+        late.readAccountIdentity { results.append($0) }
+        spinUntil { !results.isEmpty }
+        late.readAccountIdentity { results.append($0) }
+        spinUntil { results.count == 2 }
+        guard case .failure(CodexAppServerError.requestTimedOut) = results[0] else { preconditionFailure("Expected timeout") }
+        check((try? results[1].get())?.contains("current") == true, "Late reply does not satisfy a newer request")
+        late.stop()
+
+        let store = RateLimitStore(client: makeClient("reconnect"), retryDelays: [0.03])
+        let observer = QuotaObserver()
+        store.delegate = observer
+        store.start()
+        spinUntil { store.verifiedAccountKey != nil }
+        check(store.quotaReadCount == 2 && observer.states.last?.fiveHour?.remainingPercent == 60,
+              "A silent initialized child is replaced and the replacement is verified")
+        store.stop()
     }
 
     static func testWindowClassification() {

@@ -52,3 +52,29 @@ struct RuntimeLifecycleTests {
         #expect(snapshots.count == delivered)
     }
 }
+
+extension RuntimeLifecycleTests {
+    @Test @MainActor func immediateHostExitThenStopPersistsRecoveryFloorBeforeModeSwitch() async throws {
+        let f = try Fixture(), log = try f.log(), url = f.home.appendingPathComponent("state/checkpoint.json")
+        try f.append("task_started", to: log, date: f.now.addingTimeInterval(-1))
+        let first = TaskEngineController(home: f.home, mode: .legacy, checkpointURL: url)
+        var running = 0
+        first.onUpdate = { running = $0.runningIDs.count }
+        first.start()
+        #expect(try await eventually { running == 1 })
+        first.hostUnavailable()
+        first.stop()
+        let second = TaskEngineController(home: f.home, mode: .hooks, checkpointURL: url)
+        var snapshot: TaskEngineSnapshot?
+        second.onUpdate = { snapshot = $0 }
+        second.start()
+        #expect(try await eventually { snapshot != nil })
+        #expect(snapshot?.runningIDs.isEmpty == true)
+        second.stop()
+        let worker: Bool = await withCheckedContinuation { continuation in
+            TaskEngineController.afterPendingStops { continuation.resume(returning: !Thread.isMainThread) }
+        }
+        #expect(worker)
+        #expect(try TaskCheckpointStore(url: url).load().recoveryNotBefore != nil)
+    }
+}

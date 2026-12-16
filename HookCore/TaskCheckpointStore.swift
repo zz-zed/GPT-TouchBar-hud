@@ -53,6 +53,7 @@ public final class TaskCheckpointStore {
     public let url: URL
     public static let maximumBytes = 8 * 1024 * 1024
     public static let maximumEntries = 8192
+    private(set) var encodingCount = 0
     public init(url: URL) { self.url = url }
     func load() throws -> TaskEngineCheckpoint {
         let data = try HookPaths.read(url, maximum: Self.maximumBytes, privateOnly: true)
@@ -153,6 +154,7 @@ public final class TaskCheckpointStore {
     }
     func save(_ checkpoint: TaskEngineCheckpoint) throws {
         try Self.validateEncodingBudget(checkpoint)
+        encodingCount += 1
         let data = try JSONEncoder().encode(checkpoint)
         guard data.count <= Self.maximumBytes else { throw HookFailure.budget }
         try HookPaths.ensurePrivateDirectory(url.deletingLastPathComponent())
@@ -161,5 +163,53 @@ public final class TaskCheckpointStore {
         let directory = try HookPaths.openDirectory(url.deletingLastPathComponent(), privateOnly: true)
         defer { close(directory) }
         guard fsync(directory) == 0 else { throw HookFailure.io }
+    }
+}
+
+/// Owned by the same serial worker as journal readers. Dirty progress has a fixed
+/// first-change deadline. Further input cannot postpone the write or reset a retry.
+final class TaskCheckpointSchedule {
+    static let maximumDelay: TimeInterval = 60
+    let store: TaskCheckpointStore?
+    private var saved: TaskEngineCheckpoint?
+    private var dirty = false
+    private var urgent = false
+    private var failures = 0
+    private(set) var due: Date?
+    var failed: Bool { failures > 0 }
+    var lastSuccessfulSave: Date? { saved?.savedAt }
+
+    init(store: TaskCheckpointStore?) { self.store = store }
+
+    func load() throws -> TaskEngineCheckpoint? {
+        saved = try store?.load()
+        return saved
+    }
+
+    func changed(urgent: Bool = false) {
+        guard store != nil else { return }
+        dirty = true
+        self.urgent = self.urgent || urgent
+    }
+
+    /// Only a lifecycle boundary with no guaranteed future poll can bypass retry backoff.
+    func commit(now: Date, stopping: Bool = false, build: () throws -> TaskEngineCheckpoint) throws {
+        guard let store, dirty else { return }
+        if due == nil { due = now.addingTimeInterval(Self.maximumDelay) }
+        guard stopping || now >= (due ?? now) || (!failed && (saved == nil || urgent)) else { return }
+        do {
+            let next = try build()
+            // Compare typed metadata, excluding time and unordered set encoding.
+            if failed || next.entries != saved?.entries || next.completionIDs != saved?.completionIDs
+                || next.recoveryNotBefore != saved?.recoveryNotBefore {
+                try store.save(next)
+                saved = next
+            }
+            failures = 0; due = nil; dirty = false; urgent = false
+        } catch {
+            failures = min(failures + 1, 7)
+            due = now.addingTimeInterval(min(60, pow(2, Double(failures - 1))))
+            throw error
+        }
     }
 }

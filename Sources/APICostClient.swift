@@ -95,11 +95,20 @@ private final class APICostRequest: APICostCancellation {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.timeoutInterval = 30
         task = session.dataTask(with: request) { [weak self] data, response, error in
-            DispatchQueue.main.async { [weak self] in self?.receive(data, response: response, error: error) }
+            // Decode on URLSession's background callback queue. The main thread
+            // owns cancellation and commits only a complete, current page.
+            let page: APICostPage?
+            if error == nil, (response as? HTTPURLResponse)?.statusCode == 200,
+               let data, data.count <= 2_000_000 {
+                page = try? JSONDecoder().decode(APICostPage.self, from: data)
+            } else {
+                page = nil
+            }
+            DispatchQueue.main.async { [weak self] in self?.receive(page, response: response, error: error) }
         }
         task?.resume()
     }
-    private func receive(_ data: Data?, response: URLResponse?, error: Error?) {
+    private func receive(_ page: APICostPage?, response: URLResponse?, error: Error?) {
         guard completion != nil else { return }
         if let error { finish(.failure((error as? URLError)?.code == .timedOut ? .timeout : .network)); return }
         guard let response = response as? HTTPURLResponse else { finish(.failure(.network)); return }
@@ -110,7 +119,7 @@ private final class APICostRequest: APICostCancellation {
         case 429: finish(.failure(.rateLimited(Self.retryDate(response.value(forHTTPHeaderField: "Retry-After"), now: now())))); return
         default: finish(.failure(.service)); return
         }
-        guard let data, data.count <= 2_000_000, let page = try? JSONDecoder().decode(APICostPage.self, from: data) else {
+        guard let page else {
             finish(.failure(.invalidData)); return
         }
         for bucket in page.data {

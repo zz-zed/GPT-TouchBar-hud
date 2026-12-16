@@ -215,3 +215,24 @@ struct InventoryIsolationTests {
     }
 
 }
+
+extension InventoryIsolationTests {
+    @Test func expiredDiscoveryBudgetRetriesWithoutLosingPage() throws {
+        let f = try Fixture(), inventory = TaskInventory(home: f.home, pageSize: 1)
+        for id in ["a", "b", "c"] { _ = try f.log(id) }
+        try f.sql("UPDATE threads SET updated_at=0")
+        let first = inventory.discover(now: f.now)
+        #expect(first.entries.map(\.identity) == [TaskIdentity(session: "a")])
+        let stalled = inventory.discover(now: f.now, timeBudget: 0.001, cancelled: {
+            Thread.sleep(forTimeInterval: 0.005)
+            return false
+        })
+        #expect(stalled.failed && inventory.lastDiscoveryFailure == .budget)
+        #expect(inventory.entries.count == 1 && !stalled.completedTraversal)
+        let next = inventory.discover(now: f.now)
+        #expect(next.entries.map(\.identity) == [TaskIdentity(session: "b")])
+        #expect(inventory.lastDiscoveryFailure == nil)
+        #expect(inventory.discover(now: f.now).completedTraversal)
+        #expect(inventory.entries.count == 3)
+    }
+}

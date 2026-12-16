@@ -18,6 +18,8 @@ final class AppLifecycleCoordinator {
     private let quotaAlerts: QuotaAlertMonitor
     private let persistentTouchBar: PersistentTouchBarController
     private(set) var state = AppLifecycleState()
+    private var taskStartDeferred = false
+    private var workSuspended: Bool?
     private var terminationInProgress = false
     private var terminationReason: DiagnosticExitReason = .system
     var taskStatusEnabled: () -> Bool = { UserDefaults.standard.object(forKey: "taskStatusEnabled") as? Bool ?? true }
@@ -25,6 +27,7 @@ final class AppLifecycleCoordinator {
     var onHostStarted: (() -> Void)?
     var onHostAbsentAtLaunch: (() -> Void)?
     var onResetCompletion: (() -> Void)?
+    var onWorkSuspended: ((Bool) -> Void)?
     var onSessionSuspended: ((Bool) -> Void)?
     var onStopPresentation: (() -> Void)?
     var acceptsCallbacks: Bool { state.runtimeRunning && !terminationInProgress }
@@ -44,15 +47,17 @@ final class AppLifecycleCoordinator {
         hostMonitor.onCodexStarted = { [weak self] in self?.codexChanged(running: true) }
         hostMonitor.onCodexStopped = { [weak self] in self?.codexChanged(running: false) }
     }
-    func start() {
+    func start(initialPauses: Set<AppLifecycleState.PauseReason> = []) {
         guard state.runtime == .stopped, !terminationInProgress else { return }
         hostMonitor.start()
-        let transition = state.start(hostRunning: hostMonitor.hostIsRunningNow(), codexRunning: hostMonitor.codexIsRunningNow())
+        let transition = state.start(hostRunning: hostMonitor.hostIsRunningNow(), codexRunning: hostMonitor.codexIsRunningNow(),
+                                     initialPauses: initialPauses)
         guard transition.runtimeStarted else { return }
-        onStartPresentation?()
-        if state.sessionSuspended { onSessionSuspended?(true) }
-        taskMonitor.prepareForHost(displayEnabled: taskStatusEnabled())
         updateWorkGates()
+        onStartPresentation?()
+        onSessionSuspended?(state.sessionSuspended)
+        taskMonitor.prepareForHost(displayEnabled: taskStatusEnabled())
+        store.start()
         if transition.hostStarted { startHostServices() }
         else {
             DiagnosticRuntimeRecorder.shared.record(.moduleRecovery(module: .host, state: .unknown, observation: .hostNotRunning))
@@ -67,6 +72,7 @@ final class AppLifecycleCoordinator {
         else if transition.hostStopped {
             terminationReason = .hostExit
             DiagnosticRuntimeRecorder.shared.record(.moduleRecovery(module: .host, state: .unknown, observation: .hostNotRunning))
+            persistentTouchBar.stop()
             taskMonitor.hostUnavailable()
             guard quitControl.canQuit() else {
                 updateWorkGates()
@@ -84,33 +90,47 @@ final class AppLifecycleCoordinator {
     private func startHostServices() {
         guard acceptsCallbacks, state.hostRunning else { return }
         DiagnosticRuntimeRecorder.shared.record(.moduleRecovery(module: .host, state: .unknown, observation: .hostRunning))
-        onResetCompletion?()
-        taskMonitor.start(displayEnabled: taskStatusEnabled())
-        if state.sessionSuspended { taskMonitor.suspend() }
+        restartTaskMonitoring()
         NSApp.setActivationPolicy(.accessory)
-        persistentTouchBar.start(); store.start()
+        persistentTouchBar.start()
         onHostStarted?()
     }
     func restartTaskMonitoring() {
         guard acceptsCallbacks else { return }
         onResetCompletion?()
-        if state.hostRunning {
-            taskMonitor.start(displayEnabled: taskStatusEnabled())
-            if state.sessionSuspended { taskMonitor.suspend() }
-        } else { taskMonitor.prepareForHost(displayEnabled: taskStatusEnabled()) }
+        taskStartDeferred = state.hostRunning && state.sessionSuspended
+        if state.hostRunning && !taskStartDeferred { taskMonitor.start(displayEnabled: taskStatusEnabled()) }
+        else { taskMonitor.prepareForHost(displayEnabled: taskStatusEnabled()) }
     }
-    func refreshQuota() { guard acceptsCallbacks else { return }; store.start() }
+    func refreshQuota() { guard acceptsCallbacks, state.quotaAlertsAllowed else { return }; store.start() }
+    private var displayBlock: DiagnosticDisplayReason? {
+        if !state.hostRunning { return .notRunning }
+        if state.pauseReasons.contains(.systemSleeping) { return .sleeping }
+        if state.pauseReasons.contains(.screenLocked) { return .screenLocked }
+        if state.pauseReasons.contains(.screenAsleep) { return .screenAsleep }
+        if state.pauseReasons.contains(.sessionInactive) { return .sessionInactive }
+        return nil
+    }
     private func updateWorkGates() {
-        if state.quotaAlertsAllowed { quotaAlerts.resume() } else { quotaAlerts.suspend() }
-        resetNewsMonitor.updateGate(codexRunning: state.codexRunning,
+        persistentTouchBar.setBlocked(displayBlock)
+        let suspended = !state.quotaAlertsAllowed
+        if workSuspended != suspended {
+            workSuspended = suspended
+            if suspended { quotaAlerts.suspend() } else { quotaAlerts.resume() }
+            store.setSuspended(suspended)
+            onWorkSuspended?(suspended)
+        }
+        resetNewsMonitor.updateGate(codexRunning: state.hostRunning && state.codexRunning,
             hudRunning: state.runtimeRunning, suspended: state.sessionSuspended)
     }
     private func setPause(_ reason: AppLifecycleState.PauseReason, active: Bool) {
         let transition = state.setPause(reason, active: active)
         guard !transition.isEmpty else { return }
-        if transition.becameSuspended { taskMonitor.suspend() }
-        if transition.becameResumed && state.hostRunning { taskMonitor.resume() }
         updateWorkGates()
+        if transition.becameSuspended { taskMonitor.suspend() }
+        if transition.becameResumed && state.hostRunning {
+            if taskStartDeferred { restartTaskMonitoring() } else { taskMonitor.resume() }
+        }
         if transition.becameSuspended || transition.becameResumed { onSessionSuspended?(state.sessionSuspended) }
     }
     func didSleep() {
@@ -121,6 +141,10 @@ final class AppLifecycleCoordinator {
         guard acceptsCallbacks else { return }
         DiagnosticRuntimeRecorder.shared.record(.lifecycle(.wake)); setPause(.systemSleeping, active: false)
         appUpdater.didWake()
+    }
+    func screensAsleep(_ asleep: Bool) {
+        guard acceptsCallbacks else { return }
+        setPause(.screenAsleep, active: asleep)
     }
     func screenLocked(_ locked: Bool) {
         guard acceptsCallbacks else { return }
@@ -135,8 +159,10 @@ final class AppLifecycleCoordinator {
     /// The reducer closes gates first. Synchronous or queued service callbacks cannot restart work.
     func stop() {
         guard state.stop().runtimeStopped else { return }
+        persistentTouchBar.stop()
+        workSuspended = nil
         quotaAlerts.suspend(); onStopPresentation?(); resetNewsMonitor.stop()
-        taskMonitor.stop(); persistentTouchBar.stop(); hostMonitor.stop(); store.stop(); appUpdater.stop()
+        taskMonitor.stop(); hostMonitor.stop(); store.stop(); appUpdater.stop()
         state.finishStop()
     }
     func quit(reason: DiagnosticExitReason = .manual) {
@@ -155,6 +181,7 @@ final class AppLifecycleCoordinator {
         stop()
         resetNewsMonitor.stop()
         let group = DispatchGroup()
+        group.enter(); taskMonitor.afterPendingStops { group.leave() }
         group.enter(); resetNewsMonitor.flush { group.leave() }
         group.enter(); DiagnosticUpgradeRecovery.prepareTermination(deadline: deadline, reason: terminationReason) { group.leave() }
         group.notify(queue: .global(qos: .utility)) { reply.complete() }

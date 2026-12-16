@@ -51,6 +51,17 @@ enum DiagnosticDisplayReason: String, Codable {
     case screenLocked, noScreen, noContent, alreadyVisible, hidden, unavailable, suppressed, unknown
     case notRunning, screenAsleep, interfaceUnavailable, geometryUnavailable, layoutUnusable, inactiveSpace, occluded
 }
+/// Cumulative counts for one recording generation. Calls carry no visibility guarantee.
+struct TouchBarActivity: Codable, Equatable {
+    var triggers = 0
+    var merged = 0
+    var skipped = 0
+    var calls = 0
+    var dismissals = 0
+    var lastSkip: DiagnosticDisplayReason?
+    var lastSkipMilliseconds: UInt64?
+    var elapsedMilliseconds: UInt64 = 0
+}
 enum DiagnosticComponent: String, Codable { case autoLauncher, quitMarker, updateProgress, instanceLock }
 enum DiagnosticGapReason: String, Codable {
     case queueFull, oversizedEvent, encodingFailure, writeFailure, corruptedLine, unsafeFile, unreadableFile
@@ -72,6 +83,7 @@ enum DiagnosticEvent: Codable {
     case display(surface: DiagnosticDisplaySurface, action: DiagnosticDisplayAction,
                  result: DiagnosticResult = .success, mode: DiagnosticDisplayMode? = nil,
                  visible: Bool? = nil, reason: DiagnosticDisplayReason? = nil)
+    case touchBarActivity(TouchBarActivity)
     case componentFailure(component: DiagnosticComponent, result: DiagnosticResult)
     case gap(reason: DiagnosticGapReason, count: Int)
     case upgrade(stage: DiagnosticUpgradeStage, result: DiagnosticResult)
@@ -82,7 +94,7 @@ enum DiagnosticEvent: Codable {
         case .lifecycle, .exitRequested: return "lifecycle"
         case .connection: return "connection"
         case .task, .taskTrace: return "task"
-        case .display: return "display"
+        case .display, .touchBarActivity: return "display"
         case .componentFailure: return "component"
         case .gap: return "storage"
         case .upgrade: return "update"

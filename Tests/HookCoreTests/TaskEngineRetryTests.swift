@@ -184,3 +184,97 @@ struct TaskEngineRetryTests {
         #expect(interrupted.readFailureCount == 65)
     }
 }
+
+struct TaskCheckpointScheduleTests {
+    @Test(arguments: [TaskSourceMode.legacy, .hooks])
+    func sustainedProgressHasAFixedDeadlineAndDurableCompletion(mode: TaskSourceMode) throws {
+        let f = try Fixture(), log = try f.log(), url = f.home.appendingPathComponent("state/checkpoint.json")
+        let engine = TaskActivityEngine(home: f.home, checkpointURL: url, sourceMode: mode)
+        engine.begin(now: f.now.addingTimeInterval(-1), generation: 1)
+        try f.append("task_started", to: log)
+        let initial = engine.poll(now: f.now, generation: 1)
+        let store = try #require(engine.checkpoints.store)
+        #expect(initial.runningIDs.count == 1 && store.encodingCount == 1)
+        for second in 1...61 {
+            let now = f.now.addingTimeInterval(Double(second))
+            try f.append("item_completed", to: log, date: now)
+            let snapshot = engine.poll(now: now, generation: 1)
+            #expect(snapshot.runningIDs == initial.runningIDs)
+            #expect(store.encodingCount == (second < 61 ? 1 : 2))
+        }
+        let completionDate = f.now.addingTimeInterval(62)
+        try f.append("task_complete", to: log, date: completionDate)
+        let completed = engine.poll(now: completionDate, generation: 1)
+        #expect(completed.recentCompletions.count == 1 && completed.runningIDs.isEmpty)
+        #expect(store.encodingCount == 3 && engine.lastSuccessfulCheckpoint == completionDate)
+        let saved = try store.load()
+        #expect(Set(saved.completionIDs.keys) == Set(completed.recentCompletions.map(\.id)))
+        #expect(saved.entries.first?.published.phase == .completed)
+        _ = engine.poll(now: completionDate.addingTimeInterval(61), generation: 1)
+        #expect(store.encodingCount == 3)
+    }
+
+    @Test func failureRetainsLatestOffsetsAndDedupWithoutEncodingOnEveryPoll() throws {
+        let f = try Fixture(), log = try f.log()
+        let directory = f.home.appendingPathComponent("state")
+        let url = directory.appendingPathComponent("checkpoint.json")
+        let engine = TaskActivityEngine(home: f.home, checkpointURL: url)
+        engine.begin(now: f.now.addingTimeInterval(-1), generation: 1)
+        try f.append("task_started", to: log)
+        _ = engine.poll(now: f.now, generation: 1)
+        let store = try #require(engine.checkpoints.store)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
+        let failedAt = f.now.addingTimeInterval(1)
+        try f.append("task_complete", to: log, date: failedAt)
+        for tick in 0..<20 {
+            let snapshot = engine.poll(now: failedAt.addingTimeInterval(Double(tick) / 20), generation: 1)
+            #expect(snapshot.activity.coverage.gaps.contains(.restart))
+            #expect(snapshot.recentCompletions.count == 1)
+        }
+        #expect(store.encodingCount == 2 && engine.lastSuccessfulCheckpoint == f.now)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        let now = failedAt.addingTimeInterval(1)
+        try f.append("task_started", turn: "new", to: log, date: now)
+        let restored = engine.poll(now: now, generation: 1)
+        #expect(!restored.activity.coverage.gaps.contains(.restart))
+        #expect(store.encodingCount == 3 && engine.lastSuccessfulCheckpoint == now)
+        let saved = try store.load()
+        #expect(saved.entries.first?.published.turnID == "new" && saved.completionIDs.count == 1)
+    }
+
+    @Test func diskFullAndOversizedSnapshotsBackOffBeforeBuildingThenRecover() throws {
+        let f = try Fixture(), url = f.home.appendingPathComponent("state/checkpoint.json")
+        let store = TaskCheckpointStore(url: url)
+        let schedule = TaskCheckpointSchedule(store: store)
+        var attempts: [Int] = []
+        for second in 0...123 {
+            schedule.changed(urgent: true)
+            let now = f.now.addingTimeInterval(Double(second))
+            do {
+                try schedule.commit(now: now) {
+                    attempts.append(second)
+                    if second < 63 { throw POSIXError(.ENOSPC) }
+                    let ids = second == 63 ? Dictionary(uniqueKeysWithValues: (0...4096).map { ("id-\($0)", now) }) : [:]
+                    return TaskEngineCheckpoint(savedAt: now, entries: [], completionIDs: ids)
+                }
+            } catch {
+                if second == 63 { #expect(error as? HookFailure == .budget) }
+                else { #expect((error as? POSIXError)?.code == .ENOSPC) }
+            }
+            #expect(schedule.failed == (second < 123))
+        }
+        #expect(attempts == [0, 1, 3, 7, 15, 31, 63, 123])
+        #expect(store.encodingCount == 1 && schedule.due == nil)
+    }
+
+    @Test func adaptivePollingRecoversAfterIdleOrStalledBacklog() {
+        var schedule = TaskPollSchedule()
+        for _ in 0..<10 { _ = schedule.next(hasBacklog: false, progressed: false, active: false) }
+        #expect(schedule.next(hasBacklog: false, progressed: false, active: false) == 4)
+        #expect(schedule.next(hasBacklog: false, progressed: true, active: false) == 1)
+        for _ in 0..<10 { _ = schedule.next(hasBacklog: true, progressed: false, active: false) }
+        #expect(schedule.next(hasBacklog: true, progressed: false, active: false) == 1)
+        #expect(schedule.next(hasBacklog: true, progressed: true, active: false) == 0.05)
+        for _ in 0..<10 { #expect(schedule.next(hasBacklog: false, progressed: false, active: true) == 1) }
+    }
+}

@@ -18,6 +18,7 @@ public struct TaskInventoryResult {
     public var coverage: TaskInventoryCoverage = .partial
     public var failed = false
     public var completedTraversal = false
+    var advancedTraversal = false
     public var evicted: Set<TaskIdentity> = []
     public var malformedRowCount = 0
 }
@@ -30,6 +31,7 @@ public final class TaskInventory {
     public let capacity: Int
     public private(set) var entries: [TaskIdentity: TaskInventoryEntry] = [:]
     public private(set) var hasCompletedTraversal = false
+    private(set) var lastDiscoveryFailure: TaskReadFailure?
     private struct PageKey {
         let rowID: Int64
         let isNullID: Bool
@@ -76,6 +78,7 @@ public final class TaskInventory {
     public func requestFullReconciliation() { nextFullScan = .distantPast }
 
     public func discover(now: Date, evictable: Set<TaskIdentity> = [], timeBudget: TimeInterval = 0.05, cancelled: () -> Bool = { false }) -> TaskInventoryResult {
+        lastDiscoveryFailure = nil
         var result = TaskInventoryResult()
         var found: [TaskInventoryEntry] = []
         queryDeadline = ProcessInfo.processInfo.systemUptime + max(0.001, timeBudget)
@@ -124,6 +127,7 @@ public final class TaskInventory {
                 }
                 found += page.entries; observe(page)
                 retainMalformed(page.malformedRowIDs, in: &traversalMalformedRows, overflow: &traversalMalformedOverflow)
+                result.advancedTraversal = page.rawRowsCount > 0 && page.lastKey?.rowID != fullCursor?.rowID
                 fullCursor = page.lastKey ?? fullCursor
                 if page.rawRowsCount < pageSize || fullCursor?.rowID == fullUpper?.rowID {
                     fullInProgress = false; hasCompletedTraversal = true; result.completedTraversal = true
@@ -157,7 +161,10 @@ public final class TaskInventory {
                 found += page.entries; observe(page)
                 for entry in page.entries { hints.remove(entry.identity.session) }
             }
-        } catch { result.failed = true }
+        } catch {
+            lastDiscoveryFailure = TaskReadFailure(error)
+            result.failed = true
+        }
         // Commit each successfully fetched page even if a subsequent query failed. The
         // keyset cursor must never advance beyond rows absent from retained inventory.
         var changed: [TaskIdentity: TaskInventoryEntry] = [:]
@@ -237,6 +244,8 @@ public final class TaskInventory {
                 } else { page.malformedRowIDs.insert(rowID) }
                 step = sqlite3_step(statement)
             }
+            // The only interrupt source on this private connection is our budget handler.
+            if step == SQLITE_INTERRUPT { throw HookFailure.budget }
             guard step == SQLITE_DONE else { throw HookFailure.io }
             let afterFD = try HookPaths.openRegular(url); defer { close(afterFD) }
             var after = stat()

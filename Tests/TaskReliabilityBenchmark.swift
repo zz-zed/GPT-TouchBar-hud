@@ -1,7 +1,9 @@
 import Foundation
 import Darwin
 import SQLite3
+#if !TASK_ENGINE_BENCHMARK
 import HookCore
+#endif
 
 private struct ProcessSample {
     let time: Double
@@ -56,15 +58,15 @@ private final class BenchmarkFixture {
     let home = URL(fileURLWithPath: "/private/tmp/hud-benchmark-\(UUID().uuidString)")
     var database: OpaquePointer?
     let giantID = "benchmark-giant", otherID = "benchmark-other"
-    init() throws {
+    init(ids: [String]? = nil, updatedAt: Date = Date()) throws {
         try FileManager.default.createDirectory(at: home.appendingPathComponent("sessions"), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: home.path)
         guard sqlite3_open(home.appendingPathComponent("state_5.sqlite").path, &database) == SQLITE_OK else { throw HookFailure.io }
         try sql("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, archived INTEGER, source TEXT, updated_at INTEGER)")
-        for id in [giantID, otherID] {
+        for id in ids ?? [giantID, otherID] {
             let data = try JSONSerialization.data(withJSONObject: ["type": "session_meta", "payload": ["id": id, "source": "cli"]]) + Data([10])
             try data.write(to: path(id)); try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path(id).path)
-            try sql("INSERT INTO threads VALUES ('\(id)', '\(path(id).path)', 0, 'cli', \(Int(Date().timeIntervalSince1970)))")
+            try sql("INSERT INTO threads VALUES ('\(id)', '\(path(id).path)', 0, 'cli', \(Int(updatedAt.timeIntervalSince1970)))")
         }
     }
     deinit { sqlite3_close(database); try? FileManager.default.removeItem(at: home) }
@@ -74,9 +76,9 @@ private final class BenchmarkFixture {
         let handle = try FileHandle(forWritingTo: path(id)); defer { try? handle.close() }
         try handle.seekToEnd(); try handle.write(contentsOf: data)
     }
-    func event(_ type: String, id: String) throws {
+    func event(_ type: String, id: String, at date: Date = Date()) throws {
         let formatter = ISO8601DateFormatter(); formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let data = try JSONSerialization.data(withJSONObject: ["type": "event_msg", "timestamp": formatter.string(from: Date()),
+        let data = try JSONSerialization.data(withJSONObject: ["type": "event_msg", "timestamp": formatter.string(from: date),
             "payload": ["type": type, "turn_id": "turn-live"]]) + Data([10])
         try append(data, id: id)
     }
@@ -96,6 +98,7 @@ private final class BenchmarkFixture {
     }
 }
 
+#if !TASK_ENGINE_BENCHMARK
 @main enum TaskReliabilityBenchmark {
     static func pump(_ duration: Double, tick: () -> Void = {}) {
         let end = ProcessInfo.processInfo.systemUptime + duration
@@ -210,3 +213,109 @@ private final class BenchmarkFixture {
         if !valid { exit(1) }
     }
 }
+#else
+// Compile alongside HookCore/*.swift with -O -D TASK_ENGINE_BENCHMARK.
+// Compile the same harness with -D TASK_ENGINE_BASELINE for the fixed 1 s / 50 ms scheduler.
+// One scenario per process for independent peak RSS. The clock advances in 50 ms ticks.
+// CPU is actual process time spent in the engine, not an estimate of the resident app's load.
+@main enum TaskEngineBenchmark {
+    enum Scenario: String { case idle, single, multiple, backlog, index }
+    static func main() {
+        do { try run() }
+        catch {
+            let category = (error as? HookFailure).map { String(describing: $0) } ?? "fixture"
+            FileHandle.standardError.write(Data("Task engine benchmark failed (\(category)).\n".utf8))
+            exit(1)
+        }
+    }
+    static func run() throws {
+        let args = CommandLine.arguments
+        guard args.count == 3, let scenario = Scenario(rawValue: args[1]),
+              let mode = TaskSourceMode(rawValue: args[2]) else { throw HookFailure.malformed }
+        let epoch = Date(timeIntervalSince1970: 1_750_000_000)
+        let active = scenario == .idle ? [] : (0..<(scenario == .multiple ? 8 : 1)).map { "live-\($0)" }
+        let history = (0..<(scenario == .index ? 384 : 2)).map { String(format: "history-%03d", $0) }
+        let fixture = try BenchmarkFixture(ids: history + active, updatedAt: epoch.addingTimeInterval(-600))
+        try fixture.sql("UPDATE threads SET updated_at=\(Int(epoch.timeIntervalSince1970)) WHERE id LIKE 'live-%'")
+        if scenario == .backlog {
+            let block = Data(("{\"type\":\"response_item\",\"payload\":\"" + String(repeating: "x", count: 4096) + "\"}\n").utf8)
+            for _ in 0..<1024 { try fixture.append(block, id: history[0]) }
+        }
+        let url = fixture.home.appendingPathComponent("state/checkpoint.json")
+        let engine = TaskActivityEngine(home: fixture.home, checkpointURL: url, sourceMode: mode)
+        engine.begin(now: epoch, generation: 1)
+        var previousInode: ino_t?, replacements = 0, written: Int64 = 0
+        var polls = 0, read = 0, cpu = 0.0, wall = 0.0, nextPoll = 0
+        var completions = Set<String>(), latest = Set<TaskIdentity>()
+        var completedAt: Int?, startedAt: Int?
+        let terminal = 175 * 20 + 5
+        for tick in 0...3600 {
+            let now = epoch.addingTimeInterval(Double(tick) / 20)
+            if tick == 0 || tick == terminal || (tick < terminal && tick % 60 == 0) {
+                for id in active where tick != terminal || id == active.first {
+                    let kind = tick == 0 ? "task_started" : (tick == terminal ? "task_complete" : "item_completed")
+                    try fixture.event(kind, id: id, at: now)
+                    if mode == .hooks, tick == 0 || tick == terminal {
+                        engine.receiveHint(HookEvent(kind: tick == 0 ? .submitted : .stop, session: id,
+                            turn: "turn-live"), now: now, generation: 1)
+                        nextPoll = tick
+                    }
+                }
+            }
+            guard tick >= nextPoll else { continue }
+            let before = ProcessSample.capture()
+            let snapshot = engine.poll(now: now, generation: 1)
+            let after = ProcessSample.capture()
+            cpu += after.userCPU - before.userCPU + after.systemCPU - before.systemCPU
+            wall += after.time - before.time
+            polls += 1; read += snapshot.bytesRead
+            if snapshot.activity.coverage.gaps.contains(.restart) || snapshot.discoveryFailed || snapshot.readFailureCount > 0 {
+                var reason = snapshot.discoveryFailed ? "discovery" : (snapshot.readFailureCount > 0 ? "journal" : "checkpoint")
+                #if !TASK_ENGINE_BASELINE
+                if let category = engine.inventory.lastDiscoveryFailure { reason += " " + category.rawValue }
+                #endif
+                let message = "\(scenario.rawValue) \(mode.rawValue) tick \(tick) failed at \(reason).\n"
+                FileHandle.standardError.write(Data(message.utf8))
+                throw HookFailure.io
+            }
+            guard snapshot.recentCompletions.count <= 1 else { throw HookFailure.changed }
+            latest = snapshot.runningIDs
+            if startedAt == nil, !active.isEmpty, latest.count == active.count { startedAt = tick }
+            if completedAt == nil, !snapshot.recentCompletions.isEmpty { completedAt = tick }
+            completions.formUnion(snapshot.recentCompletions.map(\.id))
+            var info = stat()
+            if lstat(url.path, &info) == 0, previousInode != info.st_ino {
+                previousInode = info.st_ino; replacements += 1; written += info.st_size
+            }
+            #if TASK_ENGINE_BASELINE
+            nextPoll = tick + (snapshot.hasBacklog ? 1 : 20)
+            #else
+            nextPoll = tick + max(1, Int((engine.nextPollDelay * 20).rounded()))
+            #endif
+        }
+        let expected = Set(active.dropFirst().map { TaskIdentity(session: $0) })
+        let sourceBytes = try (history + active).reduce(0) { total, id in
+            total + (try fixture.path(id).resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
+        }
+        guard latest == expected, read == sourceBytes, completions.count == min(1, active.count),
+              active.isEmpty || startedAt != nil else { throw HookFailure.changed }
+        // The original engine encodes exactly once per successful replacement.
+        // Reject any failed poll above and verify the counter independently when available.
+        #if !TASK_ENGINE_BASELINE
+        guard engine.checkpoints.store?.encodingCount == replacements else { throw HookFailure.changed }
+        #endif
+        let values: [String: Any] = [
+            "scenario": scenario.rawValue, "mode": mode.rawValue, "simulated_seconds": 180,
+            "polls": polls, "read_bytes": read, "replacements": replacements,
+            "encodings": replacements, "logical_write_bytes": written,
+            "engine_cpu_seconds": cpu, "engine_wall_seconds": wall,
+            "peak_process_rss_bytes": ProcessSample.capture().peakResidentBytes,
+            "start_seconds": startedAt.map { Double($0) / 20 } as Any? ?? NSNull(),
+            "completion_seconds": completedAt.map { Double($0 - terminal) / 20 } as Any? ?? NSNull(),
+            "completed": completions.count, "remaining": latest.count
+        ]
+        let data = try JSONSerialization.data(withJSONObject: values, options: [.sortedKeys])
+        FileHandle.standardOutput.write(data + Data([10]))
+    }
+}
+#endif

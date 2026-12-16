@@ -57,6 +57,9 @@ public enum HookConfiguration {
     }
     /// Returns the byte-verified backup, when the target already existed. Rejects stale review plans.
     @discardableResult public static func apply(_ plan: HookConfigurationPlan) throws -> URL? {
+        try apply(plan, backupVerified: { _ in })
+    }
+    static func apply(_ plan: HookConfigurationPlan, backupVerified: (URL) throws -> Void) throws -> URL? {
         guard try readOptional(plan.target) == plan.original else { throw HookFailure.changed }
         var backup: URL?
         if let data = plan.original {
@@ -65,6 +68,7 @@ public enum HookConfiguration {
             try HookPaths.atomicWrite(data, to: url)
             guard try HookPaths.read(url, maximum: maximumBytes, privateOnly: true) == data else { throw HookFailure.io }
             backup = url
+            try backupVerified(url)
         }
         guard try readOptional(plan.target) == plan.original else { throw HookFailure.changed }
         try HookPaths.atomicWrite(plan.proposed, to: plan.target)
@@ -79,7 +83,7 @@ public enum HookConfiguration {
         try HookPaths.atomicWrite(original, to: plan.target)
         guard try readOptional(plan.target) == original else { throw HookFailure.io }
     }
-    private static func readOptional(_ url: URL) throws -> Data? {
+    static func readOptional(_ url: URL) throws -> Data? {
         let parent = try HookPaths.openDirectory(url.deletingLastPathComponent()); defer { close(parent) }
         var info = stat()
         if fstatat(parent, url.lastPathComponent, &info, AT_SYMLINK_NOFOLLOW) != 0 {

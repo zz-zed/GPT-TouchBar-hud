@@ -9,6 +9,7 @@ struct AppLifecycleState: Equatable {
 
     enum PauseReason: Hashable {
         case screenLocked
+        case screenAsleep
         case systemSleeping
         case sessionInactive
     }
@@ -59,7 +60,7 @@ struct AppLifecycleState: Equatable {
     var runtimeRunning: Bool { runtime == .active }
     var sessionSuspended: Bool { !pauseReasons.isEmpty }
 
-    /// Aggregate supported-host availability controls quota alerts; quota collection keeps its existing lifecycle.
+    /// Quota collection, API costs and quota alerts share the aggregate host gate.
     var quotaAlertsAllowed: Bool {
         runtimeRunning && hostRunning && !sessionSuspended
     }
@@ -73,9 +74,10 @@ struct AppLifecycleState: Equatable {
     /// A restart retains pause reasons: stopping does not prove the screen was
     /// unlocked, the system woke, or the user session became active.
     @discardableResult
-    mutating func start(hostRunning: Bool, codexRunning: Bool) -> Transition {
+    mutating func start(hostRunning: Bool, codexRunning: Bool, initialPauses: Set<PauseReason> = []) -> Transition {
         guard runtime == .stopped else { return .none }
         runtime = .active
+        pauseReasons.formUnion(initialPauses)
         self.hostRunning = hostRunning
         self.codexRunning = codexRunning
         return Transition(didChange: true, runtimeStarted: true,

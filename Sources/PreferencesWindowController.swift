@@ -137,7 +137,7 @@ final class PreferencesWindowController: NSWindowController {
     func updateAutoLaunch(enabled: Bool, error: String? = nil, busy: Bool = false) {
         autoLaunch.state = enabled ? .on : .off
         autoLaunch.isEnabled = !busy
-        autoLaunchStatus.stringValue = busy ? "正在更新启动设置…" : (error ?? "关闭后仍可手动打开应用；重启后保留选择。")
+        autoLaunchStatus.stringValue = busy ? "正在更新启动设置…" : (error ?? "连续异常退出会延迟自动启动，最长 5 分钟。可随时手动打开应用。")
         autoLaunchStatus.toolTip = busy ? nil : error
         autoLaunchStatus.textColor = busy || error == nil ? .secondaryLabelColor : .systemRed
     }
@@ -209,7 +209,7 @@ final class PreferencesWindowController: NSWindowController {
         tasks.state = taskEnabled ? .on : .off
         persistent.state = persistentEnabled ? .on : .off
         persistent.isEnabled = persistentAvailable
-        availability.stringValue = persistentAvailable ? "切换 App 后继续显示额度条。隐藏浮窗不影响 Touch Bar 常驻。" : "当前系统常驻接口不可用，保留原有焦点绑定显示。"
+        availability.stringValue = persistentAvailable ? "关闭常驻可启用兼容模式，仅在浮窗获得焦点时显示额度条。" : "当前系统常驻接口不可用，保留原有焦点绑定显示。"
         updateAppUpdate(appUpdate)
         backgroundSlider.doubleValue = appearance.backgroundOpacity * 100
         foregroundSlider.doubleValue = appearance.contentOpacity * 100

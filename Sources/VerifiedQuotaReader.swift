@@ -28,26 +28,40 @@ enum QuotaIdentityError: LocalizedError {
 /// and raw account metadata never enter notification preferences or reports.
 final class VerifiedQuotaReader {
     private let client: QuotaSnapshotClient
+    private var generation = 0
 
     init(client: QuotaSnapshotClient) { self.client = client }
 
+    func invalidate() { generation += 1 }
+
     func read(completion: @escaping (Result<VerifiedQuotaSnapshot, Error>) -> Void) {
+        let revision = generation
         client.readAccountIdentity { [weak self] first in
-            guard let self else { return }
+            guard let self, self.generation == revision else { return }
+            if case .failure(let error) = first, Self.isConnectionError(error) {
+                completion(.failure(error))
+                return
+            }
             guard case .success(let identity?) = first, !identity.isEmpty else {
                 // Older hosts may expose quotas without account metadata. Keep
                 // their live display available, but never authorize an alert.
-                self.client.readRateLimits { result in
+                self.client.readRateLimits { [weak self] result in
+                    guard self?.generation == revision else { return }
                     completion(result.map { VerifiedQuotaSnapshot(accountKey: nil, response: $0) })
                 }
                 return
             }
             self.client.readRateLimits { [weak self] result in
-                guard let self else { return }
+                guard let self, self.generation == revision else { return }
                 switch result {
                 case .failure(let error): completion(.failure(error))
                 case .success(let response):
-                    self.client.readAccountIdentity { last in
+                    self.client.readAccountIdentity { [weak self] last in
+                        guard self?.generation == revision else { return }
+                        if case .failure(let error) = last, Self.isConnectionError(error) {
+                            completion(.failure(error))
+                            return
+                        }
                         guard case .success(let confirmed?) = last, !confirmed.isEmpty else {
                             completion(.failure(QuotaIdentityError.unavailable))
                             return
@@ -61,6 +75,13 @@ final class VerifiedQuotaReader {
                     }
                 }
             }
+        }
+    }
+
+    private static func isConnectionError(_ error: Error) -> Bool {
+        switch error {
+        case CodexAppServerError.requestTimedOut, CodexAppServerError.processUnavailable: return true
+        default: return false
         }
     }
 }

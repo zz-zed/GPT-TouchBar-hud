@@ -84,7 +84,10 @@ public final class TaskActivityEngine {
     public let observationSink: TaskObservationSink?
     public let inventory: TaskInventory
     public var budget: TaskEngineBudget
-    private let store: TaskCheckpointStore?
+    let checkpoints: TaskCheckpointSchedule
+    public var lastSuccessfulCheckpoint: Date? { checkpoints.lastSuccessfulSave }
+    private var cadence = TaskPollSchedule()
+    private(set) var nextPollDelay: TimeInterval = 1
     private var nodes: [TaskIdentity: Node] = [:]
     private var generation: UInt64 = 0
     private var observationStarted = Date.distantFuture
@@ -97,14 +100,11 @@ public final class TaskActivityEngine {
     private var priorityIndex = 0
     private var urgentIndex = 0
     private var schedulingSlot = 0
-    private var lastCheckpoint: TaskEngineCheckpoint?
     private var completionIDs: [String: Date] = [:]
     private var recentCompletions: [TaskCompletion] = []
     private let aliasScope = TaskObservationSequence.next()
     private var lastSequence: UInt64 = 0
     private var lastSuccessfulCheck: Date?
-    private var checkpointFailed = false
-    private var checkpointDirty = false
     private var lastCoverage: TaskInventoryCoverage = .partial
     private var latest: TaskEngineSnapshot?
 
@@ -112,11 +112,12 @@ public final class TaskActivityEngine {
                 sourceMode: TaskSourceMode = .legacy, budget: TaskEngineBudget = TaskEngineBudget()) {
         self.home = home; self.sourceMode = sourceMode; self.observationSink = sink; self.budget = budget
         inventory = TaskInventory(home: home)
-        store = checkpointURL.map(TaskCheckpointStore.init)
+        checkpoints = TaskCheckpointSchedule(store: checkpointURL.map(TaskCheckpointStore.init))
     }
     deinit { TaskObservationAliases.release(scope: aliasScope) }
     public func begin(now: Date, generation: UInt64) {
         self.generation = generation; observationStarted = now; enabled = true; paused = false
+        cadence = TaskPollSchedule()
         if !didRestore {
             didRestore = true
             restore(now: now)
@@ -132,7 +133,7 @@ public final class TaskActivityEngine {
         demote(reason: .disabled)
         recentCompletions.removeAll()
         // Stop is called on the same worker; save only, no new source discovery/read work.
-        persist(now: now)
+        persist(now: now, stopping: true)
     }
     public func reconcile(now: Date, generation: UInt64, reason: TaskReconciliationReason) {
         self.generation = generation
@@ -140,14 +141,14 @@ public final class TaskActivityEngine {
         case .sleep, .hostUnavailable:
             paused = true; pauseGap = reason == .sleep ? .sleep : .disconnected
             observationStarted = .distantFuture
-            if reason == .hostUnavailable { recoveryNotBefore = now; checkpointDirty = true }
+            if reason == .hostUnavailable { recoveryNotBefore = now; checkpoints.changed(urgent: true) }
             demote(reason: reason == .sleep ? .suspended : .hostUnavailable)
-            recentCompletions.removeAll(); persist(now: now)
+            recentCompletions.removeAll(); persist(now: now, stopping: true)
         case .hostRestart:
-            recoveryNotBefore = now; checkpointDirty = true
+            recoveryNotBefore = now; checkpoints.changed(urgent: true)
             begin(now: now, generation: generation)
         default:
-            if paused && pauseGap == .disconnected { recoveryNotBefore = now; checkpointDirty = true }
+            if paused && pauseGap == .disconnected { recoveryNotBefore = now; checkpoints.changed(urgent: true) }
             begin(now: now, generation: generation)
         }
     }
@@ -179,14 +180,14 @@ public final class TaskActivityEngine {
                     || (node.published.turnID == nil && node.candidate.turnID == nil))
         }.map { $0.entry.identity })
         let found = inventory.discover(now: now, evictable: evictable, timeBudget: min(0.05, budget.secondsPerPoll / 2), cancelled: cancelled)
-        for identity in found.evicted { nodes.removeValue(forKey: identity); checkpointDirty = true }
+        for identity in found.evicted { nodes.removeValue(forKey: identity); checkpoints.changed() }
         lastCoverage = found.coverage
         if found.malformedRowCount > 0 {
             observationSink?.record(.issue(sequence: lastSequence, generation: generation, alias: nil, reason: .malformedIndex))
         }
         for entry in found.entries {
             if entry.isSubagent || !entry.isSupported {
-                if nodes.removeValue(forKey: entry.identity) != nil { checkpointDirty = true }
+                if nodes.removeValue(forKey: entry.identity) != nil { checkpoints.changed() }
                 observationSink?.record(.excluded(sequence: lastSequence, generation: generation, alias: alias(entry.identity), mode: sourceMode,
                     reason: entry.isSubagent ? .excludedSubagent : .unsupportedSource))
                 continue
@@ -194,20 +195,22 @@ public final class TaskActivityEngine {
             if let existing = nodes[entry.identity] {
                 if existing.entry != entry {
                     existing.requestRead()
-                    checkpointDirty = true
+                    checkpoints.changed()
                 }
                 if existing.entry.path != entry.path {
                     existing.reader = TaskJournalReader(home: home, path: entry.path, expectedSessionID: entry.identity.session)
                     existing.targetEOF = nil; existing.replacementPending = true
+                    checkpoints.changed(urgent: true)
                     invalidate(existing, reason: .fileReset)
                     existing.published.firstPosition = nil; existing.published.lastPosition = nil; existing.published.fileGeneration = 0
                     existing.published.startEvidence = nil; existing.published.executionBasis = nil
                 }
                 existing.entry = entry
-            } else { nodes[entry.identity] = Node(entry: entry, home: home); checkpointDirty = true }
+            } else { nodes[entry.identity] = Node(entry: entry, home: home); checkpoints.changed() }
         }
         TaskObservationAliases.protect(scope: aliasScope, home: home, identities: Set(nodes.keys))
         observationSink?.record(.inventory(sequence: lastSequence, generation: generation, coverage: found.coverage, discovered: found.entries.count, retained: nodes.count))
+        var progressed = found.advancedTraversal
         var bytesRead = 0
         var filesRead = 0
         // Rotate through the whole retained inventory. A workload limit is never an inventory cap.
@@ -220,6 +223,7 @@ public final class TaskActivityEngine {
         let urgent = ordered.filter { identity in
             guard let node = nodes[identity], !node.excluded, now >= node.nextRetry else { return false }
             return node.published.isRunning || (node.published.isPending && node.published.lastKnownPhase == .active)
+                || (node.needsRead && node.entry.updatedAt >= Int64(observationStarted.timeIntervalSince1970))
         }
         var processed: Set<TaskIdentity> = []
         if !ordered.isEmpty {
@@ -247,7 +251,9 @@ public final class TaskActivityEngine {
                                                        reason: node.entry.isSubagent ? .excludedSubagent : .unsupportedSource))
                     continue
                 }
+                let requested = node.needsRead
                 let count = read(node, now: now, byteBudget: min(budget.perFileBytes, budget.totalBytes - bytesRead), cancelled: { cancelled() || ProcessInfo.processInfo.systemUptime >= deadline })
+                progressed = progressed || count > 0 || (requested && !node.needsRead)
                 bytesRead += count; filesRead += 1
             }
         }
@@ -259,6 +265,12 @@ public final class TaskActivityEngine {
         })
         recentCompletions.removeAll { now.timeIntervalSince($0.occurredAt) >= 30 || !supportedCompletionIDs.contains($0.id) }
         let value = snapshot(now: now, bytesRead: bytesRead, filesRead: filesRead, discoveryFailed: found.failed)
+        nextPollDelay = cadence.next(hasBacklog: value.hasBacklog, progressed: progressed,
+            active: value.activity.confirmedRunningCount > 0 || !value.recentCompletions.isEmpty
+                || nodes.values.contains { $0.lastReadFailed && $0.published.lastKnownPhase == .active })
+        if let due = checkpoints.due {
+            nextPollDelay = min(nextPollDelay, max(0.05, due.timeIntervalSince(now)))
+        }
         latest = value
         return value
     }
@@ -269,7 +281,7 @@ public final class TaskActivityEngine {
         let wasReadUnavailable = node.lastReadFailed
         defer {
             if previousPublished != node.published || previousCandidate != node.candidate || node.checkpointOffset != node.reader.committedOffset {
-                checkpointDirty = true; node.checkpointOffset = node.reader.committedOffset
+                checkpoints.changed(); node.checkpointOffset = node.reader.committedOffset
             }
         }
         do {
@@ -280,6 +292,7 @@ public final class TaskActivityEngine {
             // Cancellation may occur after complete records were consumed. Always stage those
             // records with the reader offset; the coordinator suppresses cancelled callbacks.
             if batch.resetReason != nil || node.replacementPending {
+                checkpoints.changed(urgent: true)
                 node.replacementPending = false
                 let retired = node.candidate.retiredTurnIDs
                 let limited = node.candidate.orderingCapacityLimited
@@ -371,6 +384,7 @@ public final class TaskActivityEngine {
                    terminal >= observationStarted {
                     let completion = TaskCompletion(identity: TurnIdentity(task: identity, turn: turn), occurredAt: terminal)
                     if completionIDs[completion.id] == nil {
+                        checkpoints.changed(urgent: true)
                         completionIDs[completion.id] = terminal
                         recentCompletions.append(completion)
                     }
@@ -436,6 +450,7 @@ public final class TaskActivityEngine {
             record.hasUnresolvedGap = false
             record.lastKnownPhase = .active
             let live = event.timestamp >= observationStarted && position > node.historicalThrough
+            if live { checkpoints.changed(urgent: true) }
             record.phase = live ? .active : .unknown
             record.confirmedGeneration = live ? generation : nil
             record.executionBasis = live ? .liveStart : nil
@@ -458,6 +473,7 @@ public final class TaskActivityEngine {
                 if record.phase == .completed || record.phase == .interrupted {
                     observationSink?.record(.issue(sequence: lastSequence, generation: generation, alias: alias(identity), reason: .lateOrDuplicate)); return
                 }
+                if event.timestamp >= observationStarted { checkpoints.changed(urgent: true) }
                 record.turnID = event.turnID
                 record.hasUnresolvedGap = false
                 record.phase = kind == .complete ? .completed : .interrupted
@@ -502,7 +518,7 @@ public final class TaskActivityEngine {
             node.published.phase = .unknown
         }
         node.published.confirmedGeneration = nil; node.published.freshness = freshness
-        if previous != node.published { checkpointDirty = true }
+        if previous != node.published { checkpoints.changed() }
         observationSink?.record(.transition(sequence: lastSequence, generation: generation, alias: alias(node.entry.identity), mode: sourceMode,
             before: before, after: node.published.phase, reason: reason))
     }
@@ -515,7 +531,7 @@ public final class TaskActivityEngine {
                 node.candidate.phase = .unknown
             }
             node.candidate.confirmedGeneration = nil; node.candidate.freshness = .pendingReconciliation
-            if previousCandidate != node.candidate { checkpointDirty = true }
+            if previousCandidate != node.candidate { checkpoints.changed() }
         }
     }
     private func alias(_ identity: TaskIdentity) -> UInt64 {
@@ -529,9 +545,8 @@ public final class TaskActivityEngine {
         return value.alias
     }
     private func restore(now: Date) {
-        guard let store else { return }
         do {
-            let value = try store.load()
+            guard let value = try checkpoints.load() else { return }
             inventory.restore(value.entries.map(\.inventory))
             for saved in value.entries {
                 nodes[saved.inventory.identity] = Node(entry: saved.inventory, home: home, saved: saved)
@@ -545,51 +560,46 @@ public final class TaskActivityEngine {
             observationSink?.record(.issue(sequence: lastSequence, generation: generation, alias: nil, reason: .checkpointInvalid))
         }
     }
-    private func persist(now: Date) {
-        guard let store, checkpointDirty else { return }
+    private func persist(now: Date, stopping: Bool = false) {
         do {
-            var saved: [TaskCheckpointEntry] = []
-            for node in nodes.values where !node.excluded || node.unsupportedSessionSource {
-                let journal = try node.reader.checkpoint()
-                if let journal {
-                    saved.append(TaskCheckpointEntry(inventory: node.entry, journal: journal, published: node.published,
-                        candidate: node.candidate, targetEOF: node.targetEOF))
-                } else {
-                    // A known task survives rotation with an incomplete/unverified header.
-                    // No byte position or current claim may survive without a verified journal.
-                    var known = node.published
-                    if known.phase != .unknown { known.lastKnownPhase = known.phase }
-                    known.phase = .unknown; known.confirmedGeneration = nil
-                    known.firstPosition = nil; known.lastPosition = nil; known.fileGeneration = 0
-                    known.startEvidence = nil; known.executionBasis = nil
-                    known.freshness = .pendingReconciliation
-                    var rebuilding = TaskEngineRecord(identity: node.entry.identity)
-                    rebuilding.lastKnownPhase = known.lastKnownPhase
-                    rebuilding.hasUnresolvedGap = known.hasUnresolvedGap || node.candidate.hasUnresolvedGap
-                    rebuilding.retiredTurnIDs = node.candidate.retiredTurnIDs
-                    saved.append(TaskCheckpointEntry(inventory: node.entry, journal: nil, published: known,
-                        candidate: rebuilding, targetEOF: nil))
-                }
+            try checkpoints.commit(now: now, stopping: stopping) {
+                try makeCheckpoint(now: now)
             }
-            if completionIDs.count > 4096 {
-                let ordered = completionIDs.sorted { $0.value > $1.value }
-                completionIDs = Dictionary(uniqueKeysWithValues: ordered.prefix(4096).map { ($0.key, $0.value) })
-            }
-            saved.sort { $0.inventory.identity.session < $1.inventory.identity.session }
-            let comparable = TaskEngineCheckpoint(savedAt: .distantPast, entries: saved, completionIDs: completionIDs,
-                recoveryNotBefore: recoveryNotBefore)
-            // Compare typed metadata before encoding. Set iteration order must not
-            // cause duplicate writes, and changed checkpoints are encoded only once.
-            if comparable != lastCheckpoint {
-                try store.save(TaskEngineCheckpoint(savedAt: now, entries: saved, completionIDs: completionIDs,
-                    recoveryNotBefore: recoveryNotBefore))
-                lastCheckpoint = comparable
-            }
-            checkpointFailed = false; checkpointDirty = false
         } catch {
-            checkpointFailed = true
             observationSink?.record(.issue(sequence: lastSequence, generation: generation, alias: nil, reason: .checkpointFailed))
         }
+    }
+    private func makeCheckpoint(now: Date) throws -> TaskEngineCheckpoint {
+        var saved: [TaskCheckpointEntry] = []
+        for node in nodes.values where !node.excluded || node.unsupportedSessionSource {
+            let journal = try node.reader.resume ?? node.reader.checkpoint()
+            if let journal {
+                saved.append(TaskCheckpointEntry(inventory: node.entry, journal: journal, published: node.published,
+                    candidate: node.candidate, targetEOF: node.targetEOF))
+            } else {
+                // A known task survives rotation with an incomplete/unverified header.
+                // No byte position or current claim may survive without a verified journal.
+                var known = node.published
+                if known.phase != .unknown { known.lastKnownPhase = known.phase }
+                known.phase = .unknown; known.confirmedGeneration = nil
+                known.firstPosition = nil; known.lastPosition = nil; known.fileGeneration = 0
+                known.startEvidence = nil; known.executionBasis = nil
+                known.freshness = .pendingReconciliation
+                var rebuilding = TaskEngineRecord(identity: node.entry.identity)
+                rebuilding.lastKnownPhase = known.lastKnownPhase
+                rebuilding.hasUnresolvedGap = known.hasUnresolvedGap || node.candidate.hasUnresolvedGap
+                rebuilding.retiredTurnIDs = node.candidate.retiredTurnIDs
+                saved.append(TaskCheckpointEntry(inventory: node.entry, journal: nil, published: known,
+                    candidate: rebuilding, targetEOF: nil))
+            }
+        }
+        if completionIDs.count > 4096 {
+            let ordered = completionIDs.sorted { $0.value > $1.value }
+            completionIDs = Dictionary(uniqueKeysWithValues: ordered.prefix(4096).map { ($0.key, $0.value) })
+        }
+        saved.sort { $0.inventory.identity.session < $1.inventory.identity.session }
+        return TaskEngineCheckpoint(savedAt: now, entries: saved, completionIDs: completionIDs,
+            recoveryNotBefore: recoveryNotBefore)
     }
     private func snapshot(now: Date, bytesRead: Int, filesRead: Int, discoveryFailed: Bool) -> TaskEngineSnapshot {
         let included = nodes.values.filter { !$0.excluded }
@@ -603,7 +613,7 @@ public final class TaskActivityEngine {
         if lastCoverage == .malformedRows || nodes.values.contains(where: \.unsupportedSessionSource) { gaps.insert(.protocolError) }
         if discoveryFailed || failures > 0 { gaps.insert(.missingLog) }
         if included.contains(where: \.lastDecodeFailed) { gaps.insert(.malformedLog) }
-        if checkpointFailed { gaps.insert(.restart) }
+        if checkpoints.failed { gaps.insert(.restart) }
         if included.contains(where: { $0.candidate.orderingCapacityLimited }) { gaps.insert(.capacity) }
         if paused { gaps.insert(pauseGap) }
         if !enabled { gaps.insert(.disconnected) }

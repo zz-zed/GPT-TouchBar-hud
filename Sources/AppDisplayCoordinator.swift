@@ -26,6 +26,11 @@ final class AppDisplayCoordinator {
     private var menuDisplayMode = MenuBarDisplayMode.load()
     private var displayTarget = DisplayTargetResolver()
     private var sessionSuspended = false
+    private var pendingEnvironment: DispatchWorkItem?
+    private var hasSnapshot = false
+    private var notchNeedsSync = true
+    private(set) var environmentUpdateCount = 0
+    private(set) var notchUpdateCount = 0
     private(set) var hudAppearance = HUDAppearance.load()
     var onRefreshQuota: (() -> Void)?
     var onRefreshAPICosts: (() -> Void)?
@@ -62,7 +67,11 @@ final class AppDisplayCoordinator {
         controller.onRefreshAll = { [weak self] in self?.refreshAll() }
         controller.onSettings = { [weak self] in self?.onOpenPreferences?() }
         controller.onHide = { [weak self] in self?.closeHUD() }
-        controller.onVisibilityChanged = { [weak self] in self?.renderDisplayState() }
+        controller.onVisibilityChanged = { [weak self] in
+            guard let self, !self.isStopped else { return }
+            if self.notchHUD.isVisible { self.syncNotchIfNeeded() }
+            self.menu.update(self.displaySnapshot)
+        }
         controller.onCheckMessages = { [weak self] in self?.onCheckResetNews?() }
         controller.onMarkAllMessagesRead = { [weak self] in self?.onMarkAllRead?() }
         controller.onMessageSettings = { [weak self] in self?.openResetNewsPreferences() }
@@ -120,10 +129,10 @@ final class AppDisplayCoordinator {
         recordDisplayPreference(); menu.configureStatusItem()
     }
     func receiveAPICosts(_ state: APICostViewState) {
-        guard !isStopped else { return }
+        guard !isStopped, state != apiCostState else { return }
         apiCostState = state
         menu.updateAPICosts(state)
-        notchHUD.updateAPICosts(state)
+        if notchHUD.isVisible { notchHUD.updateAPICosts(state) } else { notchNeedsSync = true }
     }
     private func refreshAll() {
         guard !isStopped else { return }
@@ -154,50 +163,79 @@ final class AppDisplayCoordinator {
     }
     func renderDisplayState(reason: DiagnosticTaskConsumptionReason = .layoutRefresh) {
         guard !isStopped else { return }
+        let previous = displaySnapshot
         displaySnapshot = makeSnapshot(reason: reason)
         let state = displaySnapshot.state
         mainTaskTrace.record(state, action: reason == .completionFeedbackExpired ? .presentationRevised : .received)
-        menu.update(displaySnapshot)
-        menu.updateAPICosts(apiCostState)
-        notchHUD.updateAPICosts(apiCostState)
-        hudController.update(with: state, context: displaySnapshot.context)
-        notchHUD.update(state, taskDisplayEnabled: taskStatusEnabled, metrics: displaySnapshot.metrics, context: displaySnapshot.context)
-        persistentTouchBar.update(with: state, context: displaySnapshot.context)
-        dispatchForecast()
+        let context = displaySnapshot.context
+        let contextChanged = !hasSnapshot || context.language != previous.context.language
+            || context.calendar != previous.context.calendar || !context.calendar.isDate(context.now, inSameDayAs: previous.context.now)
+        let contentChanged = contextChanged || previous.state != state || previous.metrics != displaySnapshot.metrics
+            || previous.state.taskTrace.tasksEnabled != state.taskTrace.tasksEnabled
+        let newsChanged = contextChanged || previous.news != displaySnapshot.news || previous.forecast != displaySnapshot.forecast
+        hasSnapshot = true
+        menu.update(displaySnapshot, statusTitle: contentChanged || reason == .layoutRefresh)
+        if contentChanged {
+            hudController.update(with: state, context: context)
+            persistentTouchBar.update(with: state, context: context)
+        }
+        if newsChanged {
+            let indicator = displaySnapshot.forecast.indicator
+            hudController.updateMessages(indicator)
+            persistentTouchBar.updateMessages(indicator)
+            if resetNewsPopover.model.isVisible {
+                resetNewsPopover.update(displaySnapshot.news, forecast: displaySnapshot.forecast, context: context)
+            }
+        }
+        if contentChanged || newsChanged { notchNeedsSync = true }
+        if notchHUD.isVisible { syncNotchIfNeeded() }
         onSnapshot?(displaySnapshot)
     }
-    func renderResetNews() {
-        // News also publishes calendar/timezone changes. Keep quota dates on the
-        // same captured context while each renderer suppresses equal output.
-        renderDisplayState()
-    }
-    private func dispatchForecast() {
+    func renderResetNews() { renderDisplayState() }
+
+    private func syncNotchIfNeeded() {
+        guard notchNeedsSync, !sessionSuspended else { return }
+        notchNeedsSync = false
+        notchUpdateCount += 1
         let snapshot = displaySnapshot
-        hudController.updateMessages(snapshot.forecast.indicator)
-        persistentTouchBar.updateMessages(snapshot.forecast.indicator)
+        notchHUD.update(snapshot.state, taskDisplayEnabled: taskStatusEnabled, metrics: snapshot.metrics, context: snapshot.context)
         notchHUD.updateResetNews(snapshot.news, forecast: snapshot.forecast, context: snapshot.context)
-        resetNewsPopover.update(snapshot.news, forecast: snapshot.forecast, context: snapshot.context)
+        notchHUD.updateAPICosts(apiCostState)
     }
     func hostDidStart() {
         if hudRequestedVisible && !sessionSuspended { presentSelectedHUD() } else { hudWindow.orderOut(nil) }
         menu.updateMenuState(); renderDisplayState()
     }
     func setSessionSuspended(_ suspended: Bool) {
+        guard suspended != sessionSuspended else { return }
         sessionSuspended = suspended
+        hudController.setSuspended(suspended)
         if suspended { hidePanels() }
         else { environmentChanged(); return }
         renderDisplayState()
     }
     func environmentChanged() {
-        guard !isStopped else { return }
-        DiagnosticRuntimeRecorder.shared.record(.display(surface: .notch, action: .layout))
-        notchHUD.environmentChanged()
-        if hudRequestedVisible && !sessionSuspended { presentSelectedHUD() }
-        renderDisplayState()
+        guard !isStopped, !sessionSuspended, pendingEnvironment == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.isStopped, !self.sessionSuspended else { return }
+            self.pendingEnvironment = nil
+            self.environmentUpdateCount += 1
+            self.renderDisplayState()
+            if self.hudRequestedVisible { self.presentSelectedHUD() }
+        }
+        pendingEnvironment = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: work)
     }
-    func frontApplicationChanged() { guard !isStopped else { return }; notchHUD.environmentChanged() }
+    func frontApplicationChanged() {
+        guard !isStopped, !sessionSuspended, notchHUD.isVisible else { return }
+        notchHUD.environmentChanged()
+    }
     func stop() { isStopped = true; menu.stop(); resetCompletionFeedback(); hidePanels() }
-    func hidePanels() { notchHUD.hide(); hudWindow.orderOut(nil); resetNewsPopover.close() }
+    func hidePanels() {
+        pendingEnvironment?.cancel()
+        pendingEnvironment = nil
+        notchHUD.hide(); hudWindow.orderOut(nil); resetNewsPopover.close()
+    }
     func resetCompletionFeedback() { completionFeedback.reset() }
     func setAlwaysShowQuota(_ enabled: Bool) { notchHUD.setAlwaysShowQuota(enabled) }
     func setTaskStatusEnabled(_ enabled: Bool) {
@@ -268,14 +306,17 @@ final class AppDisplayCoordinator {
     func presentSelectedHUD() {
         guard !isStopped, !sessionSuspended else { return }
         let geometry = displayTarget.resolve(DisplayTargetResolver.candidates())
-        if hudPreferences.usesNotch(hasGeometry: geometry != nil) && notchHUD.show(in: geometry) {
-            hudWindow.orderOut(nil)
+        let useNotch = hudPreferences.usesNotch(hasGeometry: geometry != nil)
+        if useNotch { syncNotchIfNeeded() }
+        if useNotch && notchHUD.show(in: geometry) {
+            if hudWindow.isVisible { hudWindow.orderOut(nil) }
         } else {
-            notchHUD.hide()
-            hudController.prepareToShow()
+            if !hudWindow.isVisible {
+                notchHUD.hide()
+                hudController.prepareToShow()
+                DiagnosticRuntimeRecorder.shared.record(.display(surface: .floating, action: .request))
+            }
             hudWindow.orderFrontPinned()
-            DiagnosticRuntimeRecorder.shared.record(.display(surface: .floating, action: .request))
-            hudWindow.recoverPositionIfOffscreen()
         }
         menu.updateMenuState()
     }

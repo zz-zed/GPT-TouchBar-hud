@@ -43,7 +43,6 @@ final class SystemTouchBarPresenter: SystemTouchBarPresenting {
     private let dismissSelector = NSSelectorFromString("dismissSystemModalTouchBar:")
     private let presentFunction: Present?
     private let diagnostics: DiagnosticRecording
-    private var hasRequestedPresentation = false
     private let dismissFunction: Dismiss?
 
     init(diagnostics: DiagnosticRecording = NoopDiagnosticRecorder()) {
@@ -88,13 +87,9 @@ final class SystemTouchBarPresenter: SystemTouchBarPresenting {
         // Let macOS own the right-hand controls and cover this bar when expanded.
         // Never request full-width placement or alter global Control Strip prefs.
         presentFunction?(NSTouchBar.self, presentSelector, touchBar, Self.applicationRegionPlacement, nil)
-        if !hasRequestedPresentation { diagnostics.record(.display(surface: .touchBar, action: .request)) }
-        hasRequestedPresentation = true
     }
 
     func dismiss(_ touchBar: NSTouchBar) {
         dismissFunction?(NSTouchBar.self, dismissSelector, touchBar)
-        if hasRequestedPresentation { diagnostics.record(.display(surface: .touchBar, action: .hide)) }
-        hasRequestedPresentation = false
     }
 }

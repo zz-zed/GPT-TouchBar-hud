@@ -60,14 +60,18 @@ enum IdlePerformanceTests {
         check(summary.subviews.map(ObjectIdentifier.init) == originalLabels, "Menu summary retains its label instances")
         check(bar.layoutUpdateCount == barLayouts, "60 diagnostic snapshots do not measure Touch Bar layout")
         check(hud.layoutUpdateCount == hudLayouts, "60 diagnostic snapshots do not measure floating HUD layout")
+        let originalTime = summary.lastSuccessfulUpdateText
+        let timestamp = summary.subviews.compactMap { $0 as? NSTextField }.first { $0.stringValue == originalTime }
+        let originalLayouts = summary.layoutUpdateCount
         state.lastUpdated = state.lastUpdated?.addingTimeInterval(60)
         bar.update(with: state); hud.update(with: state); summary.update(state)
         check(bar.layoutUpdateCount == barLayouts && hud.layoutUpdateCount == hudLayouts,
               "Update time alone does not change quota geometry")
         check(bar.toolTip == state.statusText && hud.toolTip == state.statusText,
               "Metadata still refreshes when layout is unchanged")
-        check(summary.layoutUpdateCount == 2 && summary.subviews.map(ObjectIdentifier.init) == originalLabels,
-              "Visible summary timestamp updates using existing labels")
+        check(summary.lastSuccessfulUpdateText != originalTime && timestamp?.stringValue == summary.lastSuccessfulUpdateText
+              && summary.layoutUpdateCount == originalLayouts && summary.subviews.map(ObjectIdentifier.init) == originalLabels,
+              "Timestamp changes in place without rebuilding the menu presentation")
         state.taskStatus = nil
         summary.update(state)
         check(summary.subviews.count == originalLabels.count - 1, "Summary removes an obsolete task row")

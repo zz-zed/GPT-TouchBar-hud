@@ -17,10 +17,11 @@ private final class LifecycleQuotaClient: RateLimitClient {
         completion(.failure(CodexAppServerError.missingResult))
     }
 }
-private final class LifecycleTouchPresenter: SystemTouchBarPresenting {
+final class LifecycleTouchPresenter: SystemTouchBarPresenting {
     var isAvailable = true
-    func present(_ touchBar: NSTouchBar) {}
-    func dismiss(_ touchBar: NSTouchBar) {}
+    var presentations = 0, dismissals = 0
+    func present(_ touchBar: NSTouchBar) { presentations += 1 }
+    func dismiss(_ touchBar: NSTouchBar) { dismissals += 1 }
 }
 
 /// Uses production coordinator and display dispatch with injected local clients and platform exit actions.
@@ -42,7 +43,11 @@ enum AppLifecycleCoordinatorChecks {
         let hostMonitor = HostLifecycleMonitor(notificationCenter: NotificationCenter(), runningStateProvider: { host },
             pollTimerFactory: { action in poll = action; return Timer(timeInterval: 3600, repeats: true) { _ in } })
         let client = LifecycleQuotaClient()
-        let persistent = PersistentTouchBarController(presenter: LifecycleTouchPresenter(), defaults: defaults, notifications: NotificationCenter())
+        let notifications = NotificationCenter()
+        let presenter = LifecycleTouchPresenter()
+        var restores: [DispatchWorkItem] = []
+        let persistent = PersistentTouchBarController(presenter: presenter, hardware: .present, defaults: defaults,
+                                                     notifications: notifications, enqueue: { restores.append($0) })
         let menu = StatusMenuController(touchBarHardware: .absent, appUpdater: updater)
         defer { NSStatusBar.system.removeStatusItem(menu.statusItem) }
         let display = AppDisplayCoordinator(menu: menu, persistentTouchBar: persistent)
@@ -55,8 +60,40 @@ enum AppLifecycleCoordinatorChecks {
                 terminate: { terminations += 1 }, markManualQuit: { manualLocks += 1 }))
         lifecycle.taskStatusEnabled = { false }
         lifecycle.onStopPresentation = { displayStops += 1; display.stop() }
-        lifecycle.start(); lifecycle.start()
-        check(client.starts == 1 && lifecycle.acceptsCallbacks, "Lifecycle starts host services once")
+        var workGates: [Bool] = []
+        lifecycle.onWorkSuspended = { workGates.append($0) }
+        func settle() {
+            restores.forEach { $0.perform() }
+            restores.removeAll()
+        }
+        lifecycle.start(initialPauses: [.screenLocked, .screenAsleep]); lifecycle.start()
+        lifecycle.screensAsleep(false)
+        settle()
+        check(client.starts == 0 && presenter.presentations == 0 && persistent.presentNow(),
+            "Starting while locked defers quota and presentation even after screen wake")
+        lifecycle.screenLocked(false); lifecycle.screenLocked(false)
+        settle()
+        check(client.starts == 1 && lifecycle.acceptsCallbacks && presenter.presentations == 1, "Lifecycle starts host services once")
+        lifecycle.didSleep()
+        notifications.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        settle()
+        check(presenter.presentations == 1 && presenter.dismissals == 1, "Activation between system and display sleep cannot present")
+        lifecycle.screensAsleep(true); lifecycle.didWake(); lifecycle.refreshQuota()
+        settle()
+        check(presenter.presentations == 1 && client.starts == 1, "System wake cannot override display sleep")
+        lifecycle.screensAsleep(false); lifecycle.screensAsleep(false)
+        settle()
+        check(presenter.presentations == 2 && client.starts == 2, "A normal wake needs no unlock notification")
+        lifecycle.screenLocked(true); lifecycle.screensAsleep(true); lifecycle.screensAsleep(false)
+        notifications.post(name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        settle()
+        check(presenter.presentations == 2 && presenter.dismissals == 2, "Screen wake does not clear lock")
+        lifecycle.sessionInactive(true); lifecycle.screenLocked(false)
+        check(persistent.presentNow() && presenter.presentations == 2, "Unlock cannot override an inactive session")
+        lifecycle.sessionInactive(false); lifecycle.sessionInactive(false)
+        settle()
+        check(presenter.presentations == 3 && client.starts == 3 && workGates == [true, false, true, false, true, false],
+              "Restoring the final gate resumes the work and display once")
         lifecycle.quit()
         check(lifecycle.state.runtimeRunning && displayStops == 0 && terminations == 0 && manualLocks == 0,
             "Denied manual quit leaves runtime and display active without a manual-quit lock")
@@ -64,8 +101,8 @@ enum AppLifecycleCoordinatorChecks {
             "Denied AppKit termination presents update progress and cancels before stopping")
         host = HostLifecycleSnapshot(hostIsRunning: false, codexIsRunning: false)
         poll?()
-        check(lifecycle.state.runtimeRunning && displayStops == 0 && client.stops == 0 && terminations == 0,
-            "Denied host-exit quit retains the runtime and display during installation")
+        check(lifecycle.state.runtimeRunning && displayStops == 0 && client.stops == 3 && presenter.dismissals == 3 && workGates.last == true && terminations == 0,
+            "Denied host-exit quit retains the runtime and pauses host services during installation")
         check(!lifecycle.state.hostRunning && !lifecycle.state.codexRunning
             && !lifecycle.state.quotaAlertsAllowed && !lifecycle.state.resetNewsWorkEnabled,
             "Host and Codex facts still update and close their independent gates when exit is denied")
@@ -74,12 +111,12 @@ enum AppLifecycleCoordinatorChecks {
         canQuit = true
         lifecycle.quit(reason: .update)
         check(!lifecycle.acceptsCallbacks && lifecycle.state.runtime == .stopped && displayStops == 1
-            && client.stops == 1 && terminations == 1 && manualLocks == 1,
+            && client.stops == 3 && terminations == 1 && manualLocks == 1,
             "A later permitted update exit stops the runtime and display exactly once")
         lifecycle.stop(); lifecycle.didWake(); lifecycle.screenLocked(true); lifecycle.sessionInactive(true)
         host = HostLifecycleSnapshot(hostIsRunning: true, codexIsRunning: true)
         poll?(); display.renderDisplayState()
-        check(client.starts == 1 && displayStops == 1 && submissions == 1 && !lifecycle.acceptsCallbacks,
+        check(client.starts == 3 && displayStops == 1 && submissions == 1 && !lifecycle.acceptsCallbacks,
             "Late host, wake, session and display callbacks cannot restart a stopped runtime")
     }
 }

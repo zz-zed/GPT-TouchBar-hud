@@ -73,4 +73,27 @@ struct ConfigurationTests {
         #expect(HookEvent.sanitize(Data("{\"hook_event_name\":\"SubagentStop\",\"session_id\":\"s1\",\"turn_id\":\"t1\"}".utf8)) == nil)
         #expect(!HookEvent(kind: .stop, session: "../s", turn: "t").isValid)
     }
+
+    @Test func configurationBackupAndConcurrentEditsAreCheckedBeforeRecovery() throws {
+        let f = try Fixture(), target = f.root.appendingPathComponent("hooks.json")
+        let helper = f.root.appendingPathComponent("HookEmitter"), socket = f.ipc.appendingPathComponent("events.sock")
+        let original = Data("{}".utf8), edited = Data("{\"custom\":1}".utf8)
+        try HookPaths.atomicWrite(original, to: target)
+        let plan = try HookConfiguration.plan(target: target, helper: helper, socket: socket)
+        #expect(throws: HookFailure.self) {
+            _ = try HookConfiguration.apply(plan) { _ in
+                try HookPaths.atomicWrite(edited, to: target)
+            }
+        }
+        #expect(try Data(contentsOf: target) == edited)
+        try HookPaths.atomicWrite(original, to: target)
+        let backup = try #require(try HookConfiguration.apply(plan))
+        try HookPaths.atomicWrite(edited, to: backup)
+        #expect(throws: HookFailure.self) { try HookConfiguration.rollback(plan, backup: backup) }
+        #expect(try Data(contentsOf: target) == plan.proposed)
+        try HookPaths.atomicWrite(original, to: backup)
+        try HookPaths.atomicWrite(edited, to: target)
+        #expect(throws: HookFailure.self) { try HookConfiguration.rollback(plan, backup: backup) }
+        #expect(try Data(contentsOf: target) == edited)
+    }
 }

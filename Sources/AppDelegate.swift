@@ -37,7 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, RateLimitStoreDelegate
         observeSession()
         preferences.configureAutoLaunch()
         HostAutoLauncher.clearManualQuitLock()
-        lifecycle.start()
+        lifecycle.start(initialPauses: initialPauses())
         display.receiveNews(resetNewsMonitor.state)
         AppUpdateProgressChannel.acknowledgeLaunch(arguments: ProcessInfo.processInfo.arguments,
             bundleURL: Bundle.main.bundleURL, bundleIdentifier: Bundle.main.bundleIdentifier, version: AppUpdater.version)
@@ -55,7 +55,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, RateLimitStoreDelegate
         lifecycle.onResetCompletion = { [weak self] in self?.display.resetCompletionFeedback() }
         lifecycle.onHostStarted = { [weak self] in self?.display.hostDidStart() }
         lifecycle.onHostAbsentAtLaunch = { [weak self] in self?.display.environmentChanged() }
-        lifecycle.onSessionSuspended = { [weak self] in self?.display.setSessionSuspended($0); self?.apiCosts.setSuspended($0); if $0 { self?.preferences.suspendAPICostEditing() } }
+        lifecycle.onWorkSuspended = { [weak self] suspended in
+            self?.apiCosts.setSuspended(suspended)
+            if suspended { self?.preferences.suspendAPICostEditing() }
+        }
+        lifecycle.onSessionSuspended = { [weak self] in self?.display.setSessionSuspended($0) }
         lifecycle.onStopPresentation = { [weak self] in self?.apiCosts.stop(); self?.display.stop(); self?.preferences.stop() }
         display.onRefreshQuota = { [weak self] in self?.lifecycle.refreshQuota() }
         display.onCheckResetNews = { [weak self] in self?.resetNewsMonitor.checkNow() }
@@ -107,6 +111,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, RateLimitStoreDelegate
             self.display.receiveDiagnosticSnapshot(reference)
         }
     }
+    private func initialPauses() -> Set<AppLifecycleState.PauseReason> {
+        var reasons = Set<AppLifecycleState.PauseReason>()
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        if session?[kCGSessionOnConsoleKey as String] as? Bool == false { reasons.insert(.sessionInactive) }
+        if session?["CGSSessionScreenIsLocked"] as? Bool == true { reasons.insert(.screenLocked) }
+        if CGDisplayIsAsleep(CGMainDisplayID()) != 0 { reasons.insert(.screenAsleep) }
+        return reasons
+    }
     private func observeSession() {
         NotificationCenter.default.addObserver(self, selector: #selector(screenConfigurationChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         let workspace = NSWorkspace.shared.notificationCenter
@@ -114,10 +126,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, RateLimitStoreDelegate
             workspace.addObserver(self, selector: #selector(spaceOrWakeChanged), name: name, object: nil)
         }
         workspace.addObserver(self, selector: #selector(frontApplicationChanged), name: NSWorkspace.didActivateApplicationNotification, object: nil)
-        for name in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
             workspace.addObserver(self, selector: #selector(suspendPanels), name: name, object: nil)
         }
-        workspace.addObserver(self, selector: #selector(resumePanels), name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+        for name in [NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            workspace.addObserver(self, selector: #selector(resumePanels), name: name, object: nil)
+        }
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(suspendPanels), name: NSNotification.Name("com.apple.screenIsLocked"), object: nil)
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(resumePanels), name: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil)
     }
@@ -132,11 +146,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, RateLimitStoreDelegate
     }
     @objc private func suspendPanels(_ notification: Notification) {
         if notification.name.rawValue == "com.apple.screenIsLocked" { lifecycle.screenLocked(true) }
+        if notification.name == NSWorkspace.screensDidSleepNotification { lifecycle.screensAsleep(true) }
         if notification.name == NSWorkspace.willSleepNotification { lifecycle.didSleep() }
         if notification.name == NSWorkspace.sessionDidResignActiveNotification { lifecycle.sessionInactive(true) }
     }
     @objc private func resumePanels(_ notification: Notification) {
         if notification.name.rawValue == "com.apple.screenIsUnlocked" { lifecycle.screenLocked(false) }
+        if notification.name == NSWorkspace.screensDidWakeNotification { lifecycle.screensAsleep(false) }
         if notification.name == NSWorkspace.sessionDidBecomeActiveNotification { lifecycle.sessionInactive(false) }
     }
     func rateLimitStore(_ store: RateLimitStore, didUpdate state: RateLimitDisplayState) {

@@ -37,6 +37,9 @@ final class RateLimitStore {
     private var state = RateLimitDisplayState.initial
     private var refreshInFlight = false
     private var isStarted = false
+    private var isSuspended = false
+    private var consecutiveTimeouts = 0
+    private(set) var quotaReadCount = 0
     private var generation = 0
     private var requestGeneration = 0
 
@@ -54,6 +57,22 @@ final class RateLimitStore {
             return
         }
         isStarted = true
+        if !isSuspended { beginMonitoring() }
+    }
+
+    func setSuspended(_ value: Bool) {
+        guard isSuspended != value else { return }
+        isSuspended = value
+        guard isStarted else { return }
+        if value {
+            endMonitoring()
+            publish()
+        } else {
+            beginMonitoring()
+        }
+    }
+
+    private func beginMonitoring() {
         generation += 1
         let revision = generation
 
@@ -62,27 +81,11 @@ final class RateLimitStore {
             self.state.tokenUsage = usage
             self.publish()
         }
-        client.onAccountUpdated = { [weak self] in
-            guard let self, self.isStarted, self.generation == revision else { return }
-            self.requestGeneration += 1
-            self.refreshInFlight = false
-            self.verifiedAccountKey = nil
-            self.state = .initial
-            self.accountUsage.invalidate()
-            self.publish()
-            self.refresh()
-        }
-
-        client.onRateLimitsUpdated = { [weak self] in
-            guard let self, self.isStarted, self.generation == revision else { return }
-            self.refresh()
-        }
-
         refresh(forceTokenUsage: true)
     }
 
     private func connect() {
-        guard isStarted, connectionState != .connecting else { return }
+        guard isStarted, !isSuspended, connectionState != .connecting else { return }
         retryTimer?.invalidate()
         retryTimer = nil
         connectionState = .connecting
@@ -96,6 +99,15 @@ final class RateLimitStore {
         guard isStarted, generation == revision, connectionRevision == attempt,
               connectionState == .connecting else { return }
 
+        client.onAccountUpdated = { [weak self] in
+            guard let self, self.connectionRevision == attempt, self.connectionState == .connected else { return }
+            self.invalidateSnapshot()
+            self.refresh()
+        }
+        client.onRateLimitsUpdated = { [weak self] in
+            guard let self, self.connectionRevision == attempt, self.connectionState == .connected else { return }
+            self.refresh()
+        }
         client.onConnectionClosed = { [weak self] error in
             guard let self, self.isStarted, self.generation == revision,
                   self.connectionRevision == attempt, self.connectionState == .connected else { return }
@@ -127,7 +139,21 @@ final class RateLimitStore {
     }
 
     func stop() {
+        guard isStarted else { return }
         isStarted = false
+        if !isSuspended { endMonitoring() }
+    }
+
+    private func invalidateSnapshot() {
+        requestGeneration += 1
+        refreshInFlight = false
+        quotaReader.invalidate()
+        verifiedAccountKey = nil
+        state = .initial
+        accountUsage.invalidate()
+    }
+
+    private func endMonitoring() {
         connectionState = .disconnected
         connectionRevision += 1
         connectionEstablishedAt = nil
@@ -136,11 +162,8 @@ final class RateLimitStore {
         retryCount = 0
         forceTokenUsageAfterConnection = false
         generation += 1
-        requestGeneration += 1
-        refreshInFlight = false
-        verifiedAccountKey = nil
-        accountUsage.invalidate()
-        state.tokenUsage = nil
+        consecutiveTimeouts = 0
+        invalidateSnapshot()
         timer?.invalidate()
         timer = nil
         client.onConnectionClosed = nil
@@ -150,25 +173,23 @@ final class RateLimitStore {
     }
 
     func refresh(forceTokenUsage: Bool = false) {
-        guard isStarted else { return }
+        guard isStarted, !isSuspended else { return }
         guard connectionState == .connected else {
             forceTokenUsageAfterConnection = forceTokenUsageAfterConnection || forceTokenUsage
             connect()
             return
         }
-        accountUsage.refresh(force: forceTokenUsage)
-        guard !refreshInFlight else {
-            return
-        }
-
+        guard !refreshInFlight else { return }
         refreshInFlight = true
         requestGeneration += 1
         state.isRefreshing = true
         state.errorMessage = nil
-        publish()
         let revision = generation
         let requestRevision = requestGeneration
+        accountUsage.refresh(force: forceTokenUsage)
+        guard requestGeneration == requestRevision else { return }
 
+        quotaReadCount += 1
         quotaReader.read { [weak self] result in
             guard let self, self.isStarted, self.generation == revision,
                   self.requestGeneration == requestRevision else {
@@ -179,25 +200,36 @@ final class RateLimitStore {
 
             switch result {
             case .success(let snapshot):
-                if let previous = self.verifiedAccountKey, let next = snapshot.accountKey, previous != next {
+                self.consecutiveTimeouts = 0
+                if self.verifiedAccountKey != nil, self.verifiedAccountKey != snapshot.accountKey {
                     self.state = .initial
                     self.verifiedAccountKey = nil
                     self.accountUsage.invalidate()
-                    self.publish()
-                    self.accountUsage.refresh()
+                    if snapshot.accountKey != nil { self.accountUsage.refresh() }
                 }
+                guard self.requestGeneration == requestRevision else { return }
                 self.verifiedAccountKey = snapshot.accountKey
                 self.apply(snapshot.response)
             case .failure(let error):
-                if let connectionError = error as? CodexAppServerError,
-                   case .processUnavailable = connectionError {
+                if case CodexAppServerError.requestTimedOut = error {
+                    self.consecutiveTimeouts += 1
+                } else {
+                    self.consecutiveTimeouts = 0
+                }
+                if case CodexAppServerError.processUnavailable = error {
                     self.connectionFailed(error)
                     return
                 }
-                if error is QuotaIdentityError {
+                if self.consecutiveTimeouts >= 2 {
+                    self.client.stop()
+                    self.connectionFailed(error)
+                    return
+                }
+                if error is QuotaIdentityError || self.consecutiveTimeouts > 0 {
                     self.verifiedAccountKey = nil
                     self.state = .initial
                     self.accountUsage.invalidate()
+                    guard self.requestGeneration == requestRevision else { return }
                 }
                 self.state.isRefreshing = false
                 self.state.errorMessage = error.localizedDescription
@@ -209,14 +241,12 @@ final class RateLimitStore {
     private func connectionFailed(_ error: Error) {
         hadConnectionFailure = true
         let revision = generation
-        if let connectedAt = connectionEstablishedAt,
+        if let connectedAt = connectionEstablishedAt, state.lastUpdated != nil,
            ProcessInfo.processInfo.systemUptime - connectedAt >= 60 { retryCount = 0 }
         connectionEstablishedAt = nil
         connectionState = .waitingToRetry
-        requestGeneration += 1
-        refreshInFlight = false
-        verifiedAccountKey = nil
-        accountUsage.invalidate()
+        consecutiveTimeouts = 0
+        invalidateSnapshot()
         timer?.invalidate()
         timer = nil
         publishError(error.localizedDescription)
