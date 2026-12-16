@@ -30,6 +30,7 @@ final class RateLimitStore {
     private var retryTimer: Timer?
     private let retryDelays: [TimeInterval]
     private var retryCount = 0
+    private var quotaRetryCount = 0
     private var connectionState = ConnectionState.disconnected
     private var connectionRevision = 0
     private var connectionEstablishedAt: TimeInterval?
@@ -200,6 +201,10 @@ final class RateLimitStore {
 
             switch result {
             case .success(let snapshot):
+                if self.quotaRetryCount > 0 {
+                    self.quotaRetryCount = 0
+                    self.timer?.fireDate = Date().addingTimeInterval(60)
+                }
                 self.consecutiveTimeouts = 0
                 if self.verifiedAccountKey != nil, self.verifiedAccountKey != snapshot.accountKey {
                     self.state = .initial
@@ -230,6 +235,13 @@ final class RateLimitStore {
                     self.state = .initial
                     self.accountUsage.invalidate()
                     guard self.requestGeneration == requestRevision else { return }
+                }
+                // A healthy transport can still return errors while the network recovers.
+                // Advance the existing poll so a manual refresh cannot leave a second retry queued.
+                if self.state.lastUpdated == nil {
+                    let delay = self.retryDelays[self.quotaRetryCount]
+                    self.quotaRetryCount = min(self.quotaRetryCount + 1, self.retryDelays.count - 1)
+                    self.timer?.fireDate = Date().addingTimeInterval(delay)
                 }
                 self.state.isRefreshing = false
                 self.state.errorMessage = error.localizedDescription
@@ -269,9 +281,12 @@ final class RateLimitStore {
 
     private func startTimer() {
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+        quotaRetryCount = 0
+        let poll = Timer(fire: Date().addingTimeInterval(60), interval: 60, repeats: true) { [weak self] _ in
             self?.refresh()
         }
+        timer = poll
+        RunLoop.main.add(poll, forMode: .common)
     }
 
     private func apply(_ response: GetAccountRateLimitsResponse) {

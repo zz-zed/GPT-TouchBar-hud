@@ -116,6 +116,7 @@ private final class RetryObserver: DiagnosticRecording {
         check(observer.states.count == count && store.verifiedAccountKey == nil, "Stopped request cannot publish or alert")
         testConnectionRecovery()
         testSuspensionAndTimeouts()
+        testUnlockQuotaRecovery()
         testPipeFailures()
         testWindowClassification()
         print("Verified quota checks passed: \(checks)")
@@ -205,6 +206,32 @@ private final class RetryObserver: DiagnosticRecording {
               "Reconnect timer honors the retained crash-loop delay")
         check(crashing.starts == 4, "Crash-loop backoff eventually reconnects")
         backoff.stop()
+    }
+
+    static func testUnlockQuotaRecovery() {
+        let client = FakeQuotaClient()
+        let observer = QuotaObserver()
+        let store = RateLimitStore(client: client, retryDelays: [0.03, 0.05])
+        store.delegate = observer
+        store.start()
+        store.setSuspended(true)
+        client.account = "account-b"
+        client.quota = .failure(CodexAppServerError.serverError("temporarily unavailable"))
+        store.setSuspended(false)
+        check(observer.states.last?.fiveHour == nil, "Unlock never displays the previous account on failure")
+        spinUntil { client.quotaReads >= 3 }
+        client.quota = .success(response(remaining: 42))
+        spinUntil { observer.states.last?.fiveHour?.remainingPercent == 42 }
+        spin(0.12)
+        check(client.starts == 2 && client.quotaReads == 4 && store.verifiedAccountKey != nil,
+              "Transient errors retry on the live connection and success restores normal polling")
+        store.setSuspended(true)
+        client.quota = .failure(CodexAppServerError.serverError("temporarily unavailable"))
+        store.setSuspended(false)
+        store.setSuspended(true)
+        spin(0.1)
+        check(client.quotaReads == 5, "Lock cancels the pending quota retry")
+        store.stop()
     }
 
     static func testSuspensionAndTimeouts() {
