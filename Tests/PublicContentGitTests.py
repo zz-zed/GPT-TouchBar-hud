@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECK = ROOT / "scripts/check-public-content.py"
@@ -35,7 +36,8 @@ class GitPublicationTests(unittest.TestCase):
         # Isolate hooks, identity and signing settings from the developer's machine.
         self.env = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
                         GIT_AUTHOR_NAME=PUBLIC_NAME, GIT_COMMITTER_NAME=PUBLIC_NAME,
-                        GIT_AUTHOR_EMAIL=PUBLIC_EMAIL, GIT_COMMITTER_EMAIL=PUBLIC_EMAIL)
+                        GIT_AUTHOR_EMAIL=PUBLIC_EMAIL, GIT_COMMITTER_EMAIL=PUBLIC_EMAIL,
+                        HUD_WORK_ROOT=str(self.root.parent / "exports"))
         self.git("init", "-q", "-b", "main")
         self.git("init", "--bare", "-q", str(self.remote))
         self.git("remote", "add", "origin", str(self.remote))
@@ -88,6 +90,53 @@ class GitPublicationTests(unittest.TestCase):
         self.write("README.md", PRIVATE)
         self.assertEqual(self.scan("--index").returncode, 0)
         self.assertEqual(self.scan().returncode, 1)
+
+    def test_source_export_uses_only_the_checked_snapshot(self):
+        readme = "Product overview\n$Format:%B$\n"
+        self.write("README.md", readme)
+        self.write("Sources/Example.swift", "// Stable source\n")
+        self.git("add", "README.md", "Sources/Example.swift")
+        self.git("update-index", "--chmod=+x", "Sources/Example.swift")
+        self.git("commit", "-qm", PRIVATE)
+        commit = self.git("rev-parse", "HEAD").stdout.strip()
+        self.git("tag", "source-fixture")
+        self.write(".git/info/attributes", "README.md export-subst\nSources/Example.swift export-ignore\n")
+        self.write("README.md", PRIVATE)
+        self.git("add", "README.md")
+        self.write("README.md", "Unstaged changes\n")
+        self.write("local-note.txt", PRIVATE)
+        self.write(".git/info/exclude", "local-note.txt\n")
+
+        result = self.scan("--export-source", "source-fixture")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        archive_path = Path(result.stdout.splitlines()[-1])
+        self.assertEqual(archive_path.name, f"gpt-hud-source-{commit}.zip")
+        self.assertEqual(archive_path.parent.parent, Path(self.env["HUD_WORK_ROOT"]).resolve())
+        with ZipFile(archive_path) as archive:
+            self.assertCountEqual(archive.namelist(), self.git("ls-tree", "-r", "--name-only", commit).stdout.splitlines())
+            self.assertEqual(archive.read("README.md"), readme.encode())
+            self.assertEqual(archive.read("Sources/Example.swift"), b"// Stable source\n")
+            self.assertEqual(archive.getinfo("Sources/Example.swift").external_attr >> 16, 0o100755)
+            self.assertEqual(archive.comment, b"")
+
+    def test_source_export_rejects_unapproved_commit_even_with_local_replacement(self):
+        self.write("README.md", PRIVATE)
+        self.write("local-note.txt", "Unregistered fixture\n")
+        tip = self.commit("Invalid source fixture")
+        self.git("replace", tip, self.base)
+
+        result = self.scan("--export-source", tip)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("PC007", result.stderr)
+        self.assertFalse(Path(self.env["HUD_WORK_ROOT"]).exists())
+
+    def test_source_export_refuses_output_link_into_checkout(self):
+        output = Path(self.env["HUD_WORK_ROOT"])
+        output.symlink_to(self.root, target_is_directory=True)
+
+        result = self.scan("--export-source", "HEAD")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertFalse(list(self.root.glob("gpt-hud-source-*/")))
 
     def test_unregistered_file_is_rejected_even_when_content_is_benign(self):
         self.write("unreviewed.md", "Hello\n")

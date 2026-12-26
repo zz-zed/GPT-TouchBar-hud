@@ -40,6 +40,7 @@ sed "s/__PACKAGED_CDHASH__/$CDHASH/g" "$ROOT_DIR/Resources/first-open.command" >
 chmod 755 "$STAGING_DIR/首次打开助手.command"
 cp "$ROOT_DIR/Resources/first-open-guide.txt" "$STAGING_DIR/首次打开说明.txt"
 bash -n "$STAGING_DIR/首次打开助手.command"
+python3 "$ROOT_DIR/scripts/verify_app.py" --volume-layout "$STAGING_DIR" >&2
 
 rm -f "$DMG_PATH"
 hdiutil create \

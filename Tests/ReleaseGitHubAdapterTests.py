@@ -143,6 +143,66 @@ class ReleaseGitHubAdapterTests(unittest.TestCase):
                 subprocess.CompletedProcess([], 1, "", "gh: Not Found (HTTP 404)")):
             self.assertIsNone(self.api.command("api", "test", missing_ok=True))
 
+    def test_upload_uses_checked_bytes_even_if_file_changes_at_transport(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "SHA256SUMS.txt"
+            path.write_bytes(b"safe fixture")
+            sent = []
+            def transport(*args, **kwargs):
+                path.write_bytes(b"changed fixture")
+                sent.append(kwargs["payload"])
+                return ""
+            with mock.patch.object(self.api, "command", side_effect=transport):
+                self.api.upload({"id": 42}, path)
+            self.assertEqual(sent, [b"safe fixture"])
+
+    def test_unsafe_or_changed_upload_never_reaches_transport(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "manifest.json"
+            path.write_text("/" + "Users/" + "synthetic-private-marker/project")
+            with mock.patch.object(self.api, "command") as command:
+                with self.assertRaises(publisher.ReleaseError):
+                    self.api.upload({"id": 42}, path)
+                command.assert_not_called()
+                path.write_bytes(b"different fixture")
+                with self.assertRaises(publisher.ReleaseError):
+                    self.api.upload({"id": 42}, path, {"sha256": "0" * 64, "size": 1})
+                command.assert_not_called()
+
+    def test_upload_rejects_oversized_and_linked_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "fixture.dmg"
+            with path.open("wb") as stream:
+                stream.truncate(publisher.MAX_ASSET_BYTES + 1)
+            link = Path(temporary) / "link.dmg"
+            link.symlink_to(path)
+            with mock.patch.object(self.api, "command") as command:
+                for target in (path, link):
+                    with self.subTest(target=target.name), self.assertRaises((publisher.ReleaseError, OSError)):
+                        self.api.upload({"id": 42}, target)
+                command.assert_not_called()
+
+    def test_notes_mutation_during_remote_source_lookup_prevents_create(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            notes = Path(temporary) / "notes.md"
+            notes.write_text("Safe notes")
+            def source(tag):
+                notes.write_text("Changed notes")
+                return SOURCE
+            with mock.patch.object(self.api, "source", side_effect=source), \
+                    mock.patch.object(self.api, "api") as request:
+                with self.assertRaisesRegex(publisher.ReleaseError, "changed"):
+                    self.api.create(TAG, notes, SOURCE)
+                request.assert_not_called()
+
+    def test_transport_failure_does_not_expose_stderr(self):
+        marker = "synthetic-private-error"
+        with mock.patch.object(publisher.subprocess, "run", return_value=
+                subprocess.CompletedProcess([], 1, b"", marker.encode())):
+            with self.assertRaises(publisher.ReleaseError) as error:
+                self.api.command("api", "test")
+            self.assertNotIn(marker, str(error.exception))
+
     def test_upload_uses_fixed_github_host_repository_and_release_id(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "fixture #1?.dmg"
@@ -155,7 +215,8 @@ class ReleaseGitHubAdapterTests(unittest.TestCase):
                               f"?name={quote(path.name, safe='')}", args)
                 self.assertIn("Content-Length: 15", args)
                 self.assertIn("Content-Type: application/octet-stream", args)
-                self.assertEqual(args[-2:], ("--input", str(path)))
+                self.assertEqual(args[-2:], ("--input", "-"))
+                self.assertEqual(command.call_args.kwargs["payload"], b"synthetic bytes")
                 self.assertNotIn("untrusted.invalid", " ".join(args))
             with mock.patch.object(self.api, "command", side_effect=publisher.ReleaseError("HTTP 422")) as command:
                 with self.assertRaisesRegex(publisher.ReleaseError, "HTTP 422"):

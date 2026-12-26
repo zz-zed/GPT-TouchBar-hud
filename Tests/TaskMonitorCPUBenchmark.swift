@@ -3,7 +3,7 @@ import Darwin
 import SQLite3
 import HookCore
 
-/// Runs the production controller and diagnostic recorder against a private copy.
+/// Runs the production controller and diagnostic recorder against an isolated fixture.
 /// Never point it at a live CODEX_HOME: lifecycle probes append to this fixture.
 @main enum TaskMonitorCPUBenchmark {
     static func main() throws {
@@ -13,7 +13,10 @@ import HookCore
         }
         let home = URL(fileURLWithPath: CommandLine.arguments[1])
         let resultURL = URL(fileURLWithPath: CommandLine.arguments[2])
-        precondition(home.path.contains("/build/task-monitor-cpu/"))
+        let marker = home.appendingPathComponent(".hud-benchmark-fixture")
+        guard (try? String(contentsOf: marker, encoding: .utf8)) == "task-monitor-cpu-v1\n" else {
+            throw HookFailure.unavailable
+        }
         let recorder = DiagnosticRecorder(directory: home.deletingLastPathComponent().appendingPathComponent("diagnostics"))
         recorder.start()
         let trace = DiagnosticTaskEngineTrace(recorder: recorder)

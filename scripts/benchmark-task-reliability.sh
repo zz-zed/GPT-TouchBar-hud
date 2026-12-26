@@ -3,7 +3,8 @@
 set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$PROJECT_DIR"
-EVIDENCE_DIR="$PROJECT_DIR/build/task-reliability/performance"
+EVIDENCE_DIR="$(python3 scripts/private_work.py task-reliability)"
+printf 'Private benchmark output: %s\n' "$EVIDENCE_DIR"
 BASELINE_DIR="$PROJECT_DIR/build/task-reliability/baseline/source"
 mkdir -p "$EVIDENCE_DIR"
 benchmark_stage="prepare"

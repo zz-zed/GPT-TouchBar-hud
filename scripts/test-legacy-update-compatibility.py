@@ -202,21 +202,25 @@ def extract_sources(output):
     return manifest, source_root, sorted(sources)
 
 
+def inspect_mounted_dmg(dmg, arch, mount):
+    app = mount / APP_NAME
+    info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    require(info["CFBundleIdentifier"] == BUNDLE_ID, "Unexpected DMG bundle identity")
+    require(info["CFBundleName"] == "GPT HUD", "DMG does not contain the renamed product")
+    run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app])
+    run(["/usr/bin/lipo", app / "Contents/MacOS" / info["CFBundleExecutable"], "-verify_arch", arch])
+    version = info["CFBundleShortVersionString"]
+    require(dmg.name == f"GPT-TouchBar-HUD-{version}-{arch}.dmg", "Unexpected release asset filename")
+    return version
+
+
 def inspect_dmg(dmg, arch, output):
     mount = output / "preflight-mount"
     mount.mkdir()
     run(["/usr/bin/hdiutil", "attach", dmg, "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", mount],
         log=output / "preflight-attach.log")
     try:
-        app = mount / APP_NAME
-        info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
-        require(info["CFBundleIdentifier"] == BUNDLE_ID, "Unexpected DMG bundle identity")
-        require(info["CFBundleName"] == "GPT HUD", "DMG does not contain the renamed product")
-        run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app])
-        run(["/usr/bin/lipo", app / "Contents/MacOS" / info["CFBundleExecutable"], "-verify_arch", arch])
-        version = info["CFBundleShortVersionString"]
-        require(dmg.name == f"GPT-TouchBar-HUD-{version}-{arch}.dmg", "Unexpected release asset filename")
-        return version
+        return inspect_mounted_dmg(dmg, arch, mount)
     finally:
         run(["/usr/bin/hdiutil", "detach", mount], log=output / "preflight-detach.log")
 
@@ -334,25 +338,19 @@ def installer_cases(output, old, prepared, installer, version, source_version):
     return results
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dmg", required=True, type=Path)
-    parser.add_argument("--arch", required=True, choices=("arm64", "x86_64"))
-    parser.add_argument("--output", required=True, type=Path, help="New, retained evidence directory")
-    args = parser.parse_args()
+def require_native(arch):
     require(platform.system() == "Darwin", "Requires native macOS tools")
-    require(platform.machine() == args.arch, "Run only on the DMG's native architecture")
+    require(platform.machine() == arch, "Run only on the DMG's native architecture")
     translated = subprocess.run(["/usr/sbin/sysctl", "-in", "sysctl.proc_translated"], capture_output=True, text=True)
     require(translated.stdout.strip() != "1", "Rosetta execution is not a native test")
-    dmg = args.dmg.resolve(strict=True)
-    output = args.output.resolve()
-    output.mkdir(parents=True, exist_ok=False)
+
+
+def _run_update_cases(dmg, arch, output, version):
     manifest, source_root, sources = extract_sources(output)
-    version = inspect_dmg(dmg, args.arch, output)
     cleanup_test = cleanup_timeout_self_test(dmg, output)
     require(tuple(map(int, version.split("."))) > tuple(map(int, manifest["sourceVersion"].split("."))),
             "Target must be newer than the historical baseline")
-    executable, installer = build_harness(args.arch, output, source_root, sources)
+    executable, installer = build_harness(arch, output, source_root, sources)
     old = create_old_fixture(output, manifest["sourceVersion"])
     receipt_home = output / "receipt-home"
     receipt_home.mkdir()
@@ -365,20 +363,20 @@ def main():
         worker.start()
         try:
             port = server.server_address[1]
-            positive = download_case("valid", dmg, version, args.arch, "prepared", output, old, executable, port)
+            positive = download_case("valid", dmg, version, arch, "prepared", output, old, executable, port)
             results.append(positive)
             prepared = Path(positive["preparedPayload"])
             staged_installer = Path(positive["channel"]) / "install-update.sh"
             require(staged_installer.read_bytes() == installer.read_bytes(),
                     "Preparation did not copy the exact old Bundle.main installer")
-            checksum = download_case("bad-checksum", dmg, version, args.arch, "rejected", output, old, executable, port,
+            checksum = download_case("bad-checksum", dmg, version, arch, "rejected", output, old, executable, port,
                                      bad_checksum=True)
             require("SHA-256" in checksum["message"], "Checksum negative failed for an unrelated reason")
             results.append(checksum)
             parts = list(map(int, version.split(".")))
             parts[-1] += 1
             wrong_version = ".".join(map(str, parts))
-            mismatch = download_case("bad-version", dmg, wrong_version, args.arch, "rejected", output, old, executable, port)
+            mismatch = download_case("bad-version", dmg, wrong_version, arch, "rejected", output, old, executable, port)
             require("应用标识或版本不匹配" in mismatch["message"], "Version negative failed for an unrelated reason")
             results.append(mismatch)
             image = output / "tampered-image"
@@ -393,7 +391,7 @@ def main():
             tampered_dmg = output / "tampered.dmg"
             run(["/usr/bin/hdiutil", "create", "-srcfolder", image, "-volname", "Legacy update negative", "-format", "UDZO", tampered_dmg],
                 log=output / "tampered-dmg.log")
-            signature = download_case("bad-signature", tampered_dmg, version, args.arch, "rejected", output, old, executable, port)
+            signature = download_case("bad-signature", tampered_dmg, version, arch, "rejected", output, old, executable, port)
             require(signature["step"] == "validating" and signature["message"] == "更新准备失败，原应用未替换。",
                     "Signature negative failed before historical signed-bundle validation")
             results.append(signature)
@@ -401,7 +399,7 @@ def main():
             server.shutdown()
             worker.join(timeout=5)
     installs = installer_cases(output, old, prepared, staged_installer, version, manifest["sourceVersion"])
-    summary = {"passed": True, "architecture": args.arch, "dmg": str(dmg), "dmgSHA256": sha256(dmg),
+    summary = {"passed": True, "architecture": arch, "dmg": str(dmg), "dmgSHA256": sha256(dmg),
                "targetVersion": version, "source": manifest, "downloadCases": results, "installerCases": installs,
                "oldBundleInstallerSHA256": sha256(staged_installer), "receiptBoundariesPassed": True,
                "controlledTimeoutCleanup": cleanup_test,
@@ -411,6 +409,20 @@ def main():
                               "historical receipt primitives tested directly; full app and real launch confirmation untested"]}
     (output / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n")
     print("PASS legacy update compatibility:", output / "summary.json", flush=True)
+    return summary
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dmg", required=True, type=Path)
+    parser.add_argument("--arch", required=True, choices=("arm64", "x86_64"))
+    parser.add_argument("--output", required=True, type=Path, help="New, retained evidence directory")
+    args = parser.parse_args()
+    require_native(args.arch)
+    dmg = args.dmg.resolve(strict=True)
+    output = args.output.resolve()
+    output.mkdir(parents=True, exist_ok=False)
+    _run_update_cases(dmg, args.arch, output, inspect_dmg(dmg, args.arch, output))
 
 
 if __name__ == "__main__":

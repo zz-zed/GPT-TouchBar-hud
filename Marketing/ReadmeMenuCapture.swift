@@ -5,6 +5,10 @@ import ResetNewsCore
 @main
 enum ReadmeMenuCapture {
     static func main() throws {
+        guard CommandLine.arguments.count == 2 else {
+            FileHandle.standardError.write(Data("Usage: ReadmeMenuCapture <output.png>\n".utf8))
+            exit(64)
+        }
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.accessory)
         let suite = "ReadmeMenuCapture." + UUID().uuidString
@@ -47,7 +51,6 @@ enum ReadmeMenuCapture {
         guard let png = bitmap.representation(using: .png, properties: [:]) else {
             throw NSError(domain: "ReadmeMenuCapture", code: 2)
         }
-        try png.write(to: URL(fileURLWithPath: "Marketing/readme-native-menu-summary-v3.png"))
-        print("Captured current native menu with fixed demo data; no account or network access.")
+        try png.write(to: URL(fileURLWithPath: CommandLine.arguments[1]), options: .withoutOverwriting)
     }
 }

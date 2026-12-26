@@ -52,20 +52,24 @@ class MemoryGitHub:
             return copy.deepcopy(response(self.current) if callable(response) else response)
         return copy.deepcopy(self.current)
 
-    def create(self, tag, notes, source_sha):
+    def create(self, tag, notes, source_sha, expected=None):
         assert source_sha == SOURCE
+        if expected is not None:
+            assert metadata.file_record(notes) == expected
         self.writes.append("create")
         self.current = {"id": 42, "tag_name": tag, "body": Path(notes).read_text(),
                         "draft": True, "prerelease": False, "assets": [], "html_url": "https://example.test/release"}
         return copy.deepcopy(self.current)
 
-    def upload(self, release, path):
+    def upload(self, release, path, expected=None):
         assert release["id"] == self.current["id"] == 42
         path = Path(path)
         self.writes.append("upload:" + path.name)
         if path.name in self.blobs:
             raise AssertionError("An existing file must never be overwritten")
         data = path.read_bytes()
+        if expected is not None:
+            assert expected == {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
         self.blobs[path.name] = data
         self.current["assets"].append({"name": path.name, "state": "uploaded", "size": len(data),
                                        "digest": "sha256:" + hashlib.sha256(data).hexdigest()})
@@ -123,10 +127,77 @@ class ReleasePublishTests(unittest.TestCase):
         self.assertEqual((self.output / "SHA256SUMS.txt").read_text(), "".join(
             f"{record['sha256']}  {record['name']}\n" for record in report["artifacts"].values()))
 
-    def test_successful_artifact_from_earlier_attempt_of_same_run_is_accepted(self):
-        self.change_manifest("arm64", "run_attempt", 1)
-        self.change_manifest("x86_64", "run_attempt", 2)
-        self.assertEqual(self.prepare()["run_id"], RUN_ID)
+    def test_workflow_checks_architecture_immediately_before_upload(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        verify = workflow.index("- name: Validate exact architecture upload")
+        upload = workflow.index("- name: Upload verified architecture payload")
+        self.assertLess(verify, upload)
+        self.assertIn("release_metadata.py verify", workflow[verify:upload])
+        self.assertEqual(workflow[verify:upload].count("- name:"), 1)
+
+    def test_direct_staging_preserves_packaged_bytes_and_manifest_contract(self):
+        folder = self.artifacts / "arm64"
+        manifest = (folder / "manifest.json").read_bytes()
+        (folder / "manifest.json").unlink()
+        package = {path: (path.stat().st_ino, path.read_bytes()) for path in folder.iterdir()}
+
+        with mock.patch.object(metadata, "git", return_value=SOURCE):
+            metadata.record_artifact(self.source, SOURCE, REPOSITORY, RUN_ID, "arm64", folder)
+
+        self.assertEqual((folder / "manifest.json").read_bytes(), manifest)
+        self.assertEqual({path: (path.stat().st_ino, path.read_bytes()) for path in package}, package)
+        metadata.validate_artifact(folder, SOURCE, REPOSITORY, RUN_ID, "arm64", VERSION, BUILD)
+
+    def test_direct_staging_rejects_bad_inputs_without_writing_a_manifest(self):
+        folder = self.artifacts / "arm64"
+        manifest = folder / "manifest.json"
+        with mock.patch.object(metadata, "git", return_value=SOURCE):
+            original = manifest.read_bytes()
+            with self.assertRaises(metadata.ReleaseError):
+                metadata.record_artifact(self.source, SOURCE, REPOSITORY, RUN_ID, "arm64", folder)
+            self.assertEqual(manifest.read_bytes(), original)
+            manifest.unlink()
+
+            checksum = folder / "SHA256SUMS.txt"
+            valid_checksum = checksum.read_text()
+            checksum.write_text("invalid checksum\n")
+            with self.assertRaises(metadata.ReleaseError):
+                metadata.record_artifact(self.source, SOURCE, REPOSITORY, RUN_ID, "arm64", folder)
+            self.assertFalse(manifest.exists())
+
+            checksum.unlink()
+            external_checksum = self.root / "external-checksum"
+            external_checksum.write_text(valid_checksum)
+            checksum.symlink_to(external_checksum)
+            with self.assertRaises(metadata.ReleaseError):
+                metadata.record_artifact(self.source, SOURCE, REPOSITORY, RUN_ID, "arm64", folder)
+            self.assertFalse(manifest.exists())
+
+    def test_extra_files_and_unknown_manifest_fields_are_rejected_before_upload(self):
+        folder = self.artifacts / "arm64"
+        extra = folder / "extra.txt"
+        extra.write_text("fixture")
+        with self.assertRaises(metadata.ReleaseError):
+            metadata.validate_artifact(folder, SOURCE, REPOSITORY, RUN_ID, "arm64", VERSION, BUILD)
+        extra.unlink()
+        self.change_manifest("arm64", "command", "fixture")
+        with self.assertRaises(metadata.ReleaseError):
+            metadata.validate_artifact(folder, SOURCE, REPOSITORY, RUN_ID, "arm64", VERSION, BUILD)
+
+    def test_changes_after_check_block_remote_writes(self):
+        for filename in ("RELEASE_NOTES.md", metadata.asset_name(VERSION, "arm64")):
+            with self.subTest(filename=filename):
+                if self.output.exists():
+                    import shutil
+                    shutil.rmtree(self.output)
+                report, api = self.prepare(), MemoryGitHub()
+                def mutate(tag):
+                    (self.output / filename).write_bytes(b"changed fixture")
+                    return None
+                api.release = mutate
+                with self.assertRaisesRegex(metadata.ReleaseError, "changed"):
+                    publisher.publish(api, report, self.output)
+                self.assertEqual(api.writes, [])
 
     def test_wrong_source_run_version_architecture_or_bytes_are_refused(self):
         original = (self.artifacts / "arm64/manifest.json").read_bytes()
@@ -226,8 +297,8 @@ class ReleasePublishTests(unittest.TestCase):
             with self.subTest(change=change):
                 api = MemoryGitHub()
                 create = api.create
-                def conflict(tag, notes, source_sha):
-                    return {**create(tag, notes, source_sha), **change}
+                def conflict(tag, notes, source_sha, expected=None):
+                    return {**create(tag, notes, source_sha, expected), **change}
                 with mock.patch.object(api, "create", side_effect=conflict), \
                         mock.patch.object(publisher.time, "sleep") as sleep:
                     with self.assertRaises(metadata.ReleaseError):

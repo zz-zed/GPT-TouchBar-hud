@@ -18,7 +18,7 @@ Release 使用固定双架构矩阵和 `fail-fast: false`，一个架构失败�
 
 `bash scripts/test-core.sh` 执行 HookCore、ResetNewsCore 测试，以及额度、任务、API 消费、更新和生命周期等应用层 fixture。公共 App 源码编译为可测试静态模块，每个 fixture 独立链接、运行。完整选择清单可用 `--list` 查看；具体边界见[测试覆盖清单](CI_TEST_COVERAGE.md)。
 
-`bash scripts/test-core.sh --smoke` 使用已构建的 Helper，验证原生进程、IPC 和单实例行为，不重复编译整个应用测试模块。发布的两个架构都执行该检查。
+发布构建后，两个架构都使用已构建的 Helper 验证原生进程和 IPC。ARM 的核心检查已覆盖单实例行为，构建后执行 `bash scripts/test-core.sh --helper-smoke`。Intel 执行 `bash scripts/test-core.sh --smoke`，一并验证单实例行为。两种冒烟检查都无需编译整个应用测试模块。
 
 生产构建使用显式 SDK、macOS 11 deployment target 和 ad-hoc 签名，GitHub runner 选择 Xcode 26.3。生产 Release 与测试 Debug 分别编译，不复用不同参数的产物。
 

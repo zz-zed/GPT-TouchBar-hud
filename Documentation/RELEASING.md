@@ -55,7 +55,9 @@ tag 必须指向 main 历史中的提交，版本与 Info.plist 一致，首次�
 
 ## 来源与产物
 
-每个架构 artifact 只包含 DMG、SHA256SUMS.txt、manifest.json 三个根文件。元数据记录 schema_version、仓库、源码 SHA、版本、Build、架构、run ID 及文件大小/摘要；不记录 attempt，也不读取历史工作流资格。
+每个架构直接在仓库外的运行器临时目录生成 DMG 和 SHA256SUMS.txt。复核校验和后在同一目录生成 manifest.json，上传的 artifact 只包含这三个根文件。元数据记录 schema_version、仓库、源码 SHA、版本、Build、架构、run ID 及文件大小/摘要；不记录 attempt，也不读取历史工作流资格。
+
+上传前执行 `release_metadata.py verify`，拒绝额外文件、链接、重复或未知清单字段以及摘要不符；publish 下载后复用同一校验。App 内部和 DMG 卷根使用明确文件清单，额外文档、日志或隐藏文件即使签名有效也会失败。
 
 发布只接受本工作流本次运行、相同源码和版本的两个架构，不拼接其他运行、提交或仓库的包。正式附件是两个 DMG、合并的 SHA256SUMS.txt 和 build-manifest.json。
 
@@ -63,7 +65,7 @@ tag 必须指向 main 历史中的提交，版本与 Info.plist 一致，首次�
 
 源码、tag 和最终发布正文复用 `scripts/check-public-content.py`。本地打包也先执行检查；新增文件必须进入经过审阅的公开路径清单。使用 API/MCP 单独更正文案时，先检查最终载荷，修改后重新检查。
 
-失败附件只上传固定字段摘要（版本、架构、源码 SHA、检查项状态、失败类别与范围），保留 7 天。摘要从工作流状态生成，不读取原始验证证据，不包含命令参数、标准输出、错误原文或本机路径。已验证的发布 payload 保留 30 天；不上传原始 JSON/log 通配目录。
+失败附件只上传在仓库外单独生成并检查的固定字段摘要（版本、架构、源码 SHA、检查项状态、失败类别与范围），保留 7 天。摘要从工作流状态生成，不读取原始验证证据，不包含命令参数、标准输出、错误原文或本机路径。已验证的发布 payload 保留 30 天；不上传原始 JSON/log 通配目录。
 
 ## 失败恢复
 
@@ -89,7 +91,7 @@ gh workflow run release.yml --ref main -f tag=v版本号
 python3 scripts/verify-public-release.py v版本号
 ```
 
-结果保存在 build/release-evidence 下。历史版本可用 `--allow-not-latest`。工具兼容此前公开清单和当前精简清单，不依赖已过期的 Actions artifact；它不修改或启动已安装 App。
+结果默认保存在仓库外的独立临时目录；可用 `--output` 指定外部位置，重用未完成下载时需同时传入 `--reuse-download` 和原目录。历史版本可用 `--allow-not-latest`。工具兼容此前公开清单和当前精简清单，不依赖已过期的 Actions artifact；它不修改或启动已安装 App。
 
 ## 验证边界
 

@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 ARCHES = ("arm64", "x86_64")
 
@@ -36,7 +37,7 @@ def validate_tag(tag, version):
 
 def git(*args, cwd=None):
     result = subprocess.run(["git", *args], cwd=cwd, text=True, capture_output=True)
-    require(result.returncode == 0, f"git {' '.join(args)} failed: {result.stderr.strip()}")
+    require(result.returncode == 0, f"git {args[0]} failed; details omitted")
     return result.stdout.strip()
 
 
@@ -81,7 +82,7 @@ def tag_reference_commit(reference, load_tag):
 
 def file_record(path):
     path = Path(path)
-    require(path.is_file() and not path.is_symlink(), f"Not a regular file: {path}")
+    require(path.is_file() and not path.is_symlink(), "Not a regular file")
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
@@ -107,13 +108,35 @@ def github_output(path, values):
                 output.write(f"{key}={value}\n")
 
 
-def create_artifact(source, source_sha, repository, run_id, arch, dmg, output):
+def artifact_identity(source_sha, repository, run_id, arch, version, build):
+    sha(source_sha)
+    require(isinstance(repository, str) and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository),
+            "Invalid repository")
+    require(type(run_id) is int and run_id > 0, "Invalid workflow run ID")
+    return {"schema_version": 2, "repository": repository, "source_sha": source_sha,
+            "version": version, "build": build, "architecture": arch, "run_id": run_id}
+
+
+def checkout_artifact_identity(source, source_sha, repository, run_id, arch):
     require(git("rev-parse", "HEAD", cwd=source) == sha(source_sha), "Source checkout does not match the locked SHA")
-    require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository), "Invalid repository")
-    require(isinstance(run_id, int) and run_id > 0, "Invalid workflow run ID")
-    version, build = source_metadata(source)
+    return artifact_identity(source_sha, repository, run_id, arch, *source_metadata(source))
+
+
+def require_artifact_files(folder, names):
+    require(folder.is_dir() and not folder.is_symlink(), "Invalid architecture directory")
+    require({entry.name for entry in folder.iterdir()} == names, "Unexpected or missing architecture files")
+
+
+def check_artifact_checksum(folder, name, record):
+    checksum = folder / "SHA256SUMS.txt"
+    file_record(checksum)
+    require(checksum.read_text(encoding="utf-8") == f"{record['sha256']}  {name}\n", "Checksum mismatch")
+
+
+def create_artifact(source, source_sha, repository, run_id, arch, dmg, output):
+    identity = checkout_artifact_identity(source, source_sha, repository, run_id, arch)
     dmg, output = Path(dmg), Path(output)
-    name = asset_name(version, arch)
+    name = asset_name(identity["version"], arch)
     require(dmg.name == name, "DMG filename does not match the version and architecture")
     record = file_record(dmg)
     require(record["size"] > 0, "DMG is empty")
@@ -121,11 +144,56 @@ def create_artifact(source, source_sha, repository, run_id, arch, dmg, output):
     output.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(dmg, output / name)
     (output / "SHA256SUMS.txt").write_text(f"{record['sha256']}  {name}\n", encoding="utf-8")
-    manifest = {"schema_version": 2, "repository": repository, "source_sha": source_sha,
-                "version": version, "build": build, "architecture": arch, "run_id": run_id,
-                "file": {"name": name, **record}}
+    manifest = {**identity, "file": {"name": name, **record}}
     write_json(output / "manifest.json", manifest)
     return manifest
+
+
+def record_artifact(source, source_sha, repository, run_id, arch, directory):
+    from private_work import external_output_path
+
+    identity = checkout_artifact_identity(source, source_sha, repository, run_id, arch)
+    name = asset_name(identity["version"], arch)
+    folder = Path(directory)
+    require_artifact_files(folder, {name, "SHA256SUMS.txt"})
+    folder = external_output_path(folder, root=source)
+    record = file_record(folder / name)
+    require(record["size"] > 0, "DMG is empty")
+    check_artifact_checksum(folder, name, record)
+    manifest = {**identity, "file": {"name": name, **record}}
+    # Install a complete manifest without replacing an existing file.
+    with tempfile.NamedTemporaryFile(dir=folder) as temporary:
+        write_json(temporary.name, manifest)
+        os.link(temporary.name, folder / "manifest.json")
+    return manifest
+
+
+def validate_artifact(folder, source_sha, repository, run_id, arch, version, build):
+    def unique_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            require(key not in result, "Duplicate architecture manifest field")
+            result[key] = value
+        return result
+    expected = artifact_identity(source_sha, repository, run_id, arch, version, build)
+    folder = Path(folder)
+    name = asset_name(version, arch)
+    require_artifact_files(folder, {name, "SHA256SUMS.txt", "manifest.json"})
+    file_record(folder / "manifest.json")
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"), object_pairs_hook=unique_pairs)
+    require(isinstance(manifest, dict) and set(manifest) == set(expected) | {"file"},
+            "Architecture manifest fields mismatch")
+    for key, value in expected.items():
+        require(type(manifest[key]) is type(value) and manifest[key] == value,
+                "Architecture manifest mismatch")
+    entry = manifest["file"]
+    require(isinstance(entry, dict) and set(entry) == {"name", "sha256", "size"}
+            and type(entry["size"]) is int and isinstance(entry["name"], str)
+            and isinstance(entry["sha256"], str), "Architecture manifest file fields mismatch")
+    record = {"name": name, **file_record(folder / name)}
+    require(record["size"] > 0 and manifest["file"] == record, "DMG digest or size mismatch")
+    check_artifact_checksum(folder, name, record)
+    return record
 
 
 def main():
@@ -136,13 +204,17 @@ def main():
     resolve.add_argument("--tag", required=True)
     resolve.add_argument("--expected-sha", help="Original push commit; reject a tag moved while queued")
     resolve.add_argument("--github-output")
-    create = commands.add_parser("create")
-    create.add_argument("--source", type=Path, default=Path("."))
-    for name in ("source-sha", "repository", "arch"):
-        create.add_argument("--" + name, required=True)
-    create.add_argument("--run-id", type=int, required=True)
-    create.add_argument("--dmg", type=Path, required=True)
-    create.add_argument("--output", type=Path, required=True)
+    for name in ("create", "record", "verify"):
+        artifact = commands.add_parser(name)
+        artifact.add_argument("--source", type=Path, default=Path("."))
+        for argument in ("source-sha", "repository", "arch"):
+            artifact.add_argument("--" + argument, required=True)
+        artifact.add_argument("--run-id", type=int, required=True)
+        if name == "create":
+            artifact.add_argument("--dmg", type=Path, required=True)
+            artifact.add_argument("--output", type=Path, required=True)
+        else:
+            artifact.add_argument("--directory", type=Path, required=True)
     args = parser.parse_args()
     if args.command == "resolve":
         expected = args.expected_sha
@@ -151,6 +223,14 @@ def main():
             expected = expected or os.environ.get("GITHUB_SHA")
         result = resolve_tag(args.source, args.tag, expected)
         github_output(args.github_output, result)
+    elif args.command == "verify":
+        require(git("rev-parse", "HEAD", cwd=args.source) == sha(args.source_sha), "Source checkout mismatch")
+        version, build = source_metadata(args.source)
+        result = validate_artifact(args.directory, args.source_sha, args.repository, args.run_id,
+                                   args.arch, version, build)
+    elif args.command == "record":
+        result = record_artifact(args.source, args.source_sha, args.repository, args.run_id,
+                                 args.arch, args.directory)
     else:
         result = create_artifact(args.source, args.source_sha, args.repository, args.run_id,
                                  args.arch, args.dmg, args.output)
@@ -160,6 +240,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ReleaseError, OSError, ValueError, KeyError) as error:
-        print(f"Release metadata failed: {error}", file=sys.stderr)
+    except (ReleaseError, OSError, ValueError, KeyError, TypeError):
+        print("Release metadata failed; details omitted", file=sys.stderr)
         sys.exit(1)

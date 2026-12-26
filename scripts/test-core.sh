@@ -14,8 +14,8 @@ case "${1:-}" in
         printf '%s\n' UpdateCompatibilityContract HookCoreTests ResetNewsCoreTests "${core_fixtures[@]}" \
             AppUpdateInstallerTests NotchModelChecks SingleInstanceLockTests
         exit 0 ;;
-    ''|--smoke) ;;
-    *) echo "Usage: bash scripts/test-core.sh [--smoke|--list]" >&2; exit 2 ;;
+    ''|--smoke|--helper-smoke) ;;
+    *) echo "Usage: bash scripts/test-core.sh [--smoke|--helper-smoke|--list]" >&2; exit 2 ;;
 esac
 [[ "$(uname -s)" == Darwin ]] || { echo 'Core executable checks require native macOS' >&2; exit 1; }
 # Fine-grained performance instrumentation belongs to the optional full suite.
@@ -60,12 +60,16 @@ raise SystemExit(result if result >= 0 else 128 - result)
 PY
 }
 
-if [[ "${1:-}" == --smoke ]]; then
+if [[ "${1:-}" == --smoke || "${1:-}" == --helper-smoke ]]; then
     # Consume the just-built native Helper. No application test module is built.
     app="${HUD_APP_DIR:-$PWD/build/GPT TouchBar HUD.app}"
     run_bounded 20 python3 Tests/NativeHelperSmokeTests.py "$app/Contents/Helpers/HookEmitter"
-    run_bounded 60 bash scripts/test-single-instance.sh
-    echo 'PASS: native Helper IPC and single-instance file/process smoke'
+    if [[ "$1" == --smoke ]]; then
+        run_bounded 60 bash scripts/test-single-instance.sh
+        echo 'PASS: native Helper IPC and single-instance file/process smoke'
+    else
+        echo 'PASS: native Helper IPC smoke'
+    fi
     exit 0
 fi
 

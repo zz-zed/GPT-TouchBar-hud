@@ -19,6 +19,7 @@ import tempfile
 from release_metadata import (ARCHES, ReleaseError, require, sha, tag_reference_commit,
                               validate_tag)
 from release_source_map import load_source_map, mapped_build_source, select_mapping
+from private_work import external_output_path, new_work_directory
 
 
 REPOSITORY = "zz-zed/GPT-TouchBar-hud"
@@ -151,7 +152,7 @@ def verify_public_files(directory, release, version, tag, source_sha, repository
     return manifest, records
 
 
-def verify_dmg(path, arch, version, build, product_name=None):
+def verify_dmg(path, arch, version, build, product_name=None, *, check_mounted=None):
     command("hdiutil", "verify", str(path))
     with tempfile.TemporaryDirectory(prefix="hud-public-mount-") as temporary:
         mount = Path(temporary) / "mount"
@@ -194,13 +195,18 @@ def verify_dmg(path, arch, version, build, product_name=None):
             require(first_open.is_file() and match.group(1) in first_open.read_text(encoding="utf-8"),
                     f"First-open helper CDHash mismatch: {arch}")
             command("bash", "-n", str(first_open))
+            if check_mounted is not None:
+                check_mounted(mount)
             return {"architecture": arch, "cdhash": match.group(1), "readOnlyMount": True,
                     "minimumSystem": EXPECTED_MIN_OS, "appFileName": APP_NAME,
                     "bundleName": info.get("CFBundleName"), "displayName": info.get("CFBundleDisplayName"),
                     "bundleIdentifier": info.get("CFBundleIdentifier"),
                     "executable": info.get("CFBundleExecutable"), "version": version, "build": build}
         finally:
-            command("hdiutil", "detach", str(mount))
+            try:
+                command("hdiutil", "detach", str(mount))
+            except ReleaseError:
+                command("hdiutil", "detach", "-force", str(mount))
 
 
 def main():
@@ -215,6 +221,8 @@ def main():
     parser.add_argument("--source-map", type=Path,
                         help="Explicitly trusted source mapping for unchanged historical release assets")
     args = parser.parse_args()
+    require(not args.reuse_download or args.output is not None, "Reuse requires an explicit external output directory")
+    requested_output = external_output_path(args.output) if args.output else None
     require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.repo) is not None, "Invalid repository")
     validate_tag(args.tag, args.tag.removeprefix("v"))
     source_map = load_source_map(args.source_map) if args.source_map else None
@@ -230,14 +238,15 @@ def main():
     notes_match = release.get("body") == tagged_notes
     require(notes_match or args.allow_notes_edit, "Public release notes differ from the tagged source")
 
-    output = args.output or Path("build/release-evidence") / f"public-{args.tag}"
+    output = requested_output or new_work_directory("release-verification")
+    print(f"Private verification output: {output}", flush=True)
     if args.reuse_download:
         require(output.is_dir() and not (output / "verification.json").exists(),
                 "Reuse requires an incomplete verification directory")
     else:
         require(not output.exists() or (output.is_dir() and not any(output.iterdir())),
                 "Output directory must be new or empty")
-        output.mkdir(parents=True, exist_ok=True)
+        output.mkdir(parents=True, exist_ok=True, mode=0o700)
         command("gh", "release", "download", args.tag, "--repo", args.repo, "--dir", str(output))
     manifest, records = verify_public_files(output, release, version, args.tag, source_sha, args.repo,
                                             source_map=source_map, current_tag=current_tag)

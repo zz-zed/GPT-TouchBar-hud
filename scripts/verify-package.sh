@@ -39,40 +39,14 @@ DMG="$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1])
 CHECKSUMS="$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve(strict=True))' "$CHECKSUMS")"
 if [[ -n "$OUTPUT" ]]; then
     [[ ! -e "$OUTPUT" ]] || { echo 'Verification output must be a new directory.' >&2; exit 1; }
-    mkdir -p "$OUTPUT"
+    OUTPUT="$(python3 "$ROOT_DIR/scripts/private_work.py" package-verification --output "$OUTPUT")"
+    mkdir -m 700 -p "$OUTPUT"
 else
-    mkdir -p "$ROOT_DIR/build/package-verification/$ARCH"
-    OUTPUT="$(mktemp -d "$ROOT_DIR/build/package-verification/$ARCH/verify.XXXXXX")"
+    OUTPUT="$(python3 "$ROOT_DIR/scripts/private_work.py" package-verification)"
 fi
 OUTPUT="$(cd "$OUTPUT" && pwd)"
+printf 'Private verification output: %s\n' "$OUTPUT"
 
-# This reads and mounts the actual DMG: version, identity, signatures, app/helper
-# architecture, Mach-O minimum OS, first-open binding and checksum are required.
-python3 scripts/check-update-compatibility.py --dmg "$DMG" --arch "$ARCH" \
-    --checksums "$CHECKSUMS" --output "$OUTPUT/contract.json"
-
-# Run the existing first-open refusal tests against the packaged app, never an
-# unrelated build directory or installed app. The test only mutates a temp copy.
-MOUNT="$(mktemp -d "${TMPDIR:-/tmp}/gpt-hud-package-verify.XXXXXX")"
-MOUNTED=0
-cleanup() {
-    if [[ "$MOUNTED" == 1 ]]; then
-        hdiutil detach "$MOUNT" || hdiutil detach -force "$MOUNT"
-    fi
-    rmdir "$MOUNT"
-}
-trap cleanup EXIT
-hdiutil attach "$DMG" -readonly -nobrowse -noautoopen -mountpoint "$MOUNT" > "$OUTPUT/first-open-mount.log"
-MOUNTED=1
-HUD_APP_DIR="$MOUNT/GPT TouchBar HUD.app" HUD_BUILD_ARCHS="$ARCH" bash scripts/verify-app.sh
-HUD_APP_DIR="$MOUNT/GPT TouchBar HUD.app" bash scripts/test-first-open.sh
-hdiutil detach "$MOUNT" > "$OUTPUT/first-open-detach.log"
-MOUNTED=0
-rmdir "$MOUNT"
-trap - EXIT
-
-python3 scripts/test-earliest-update-contract.py --version "$VERSION" --arch "$ARCH" \
-    --checksums "$CHECKSUMS" --output "$OUTPUT/earliest"
-python3 scripts/test-legacy-update-compatibility.py --dmg "$DMG" --arch "$ARCH" \
-    --output "$OUTPUT/legacy"
+python3 scripts/check-update-compatibility.py --verify-package --dmg "$DMG" --arch "$ARCH" \
+    --checksums "$CHECKSUMS" --output "$OUTPUT"
 printf 'PASS: existing native DMG and representative upgrade/rollback; evidence: %s\n' "$OUTPUT"

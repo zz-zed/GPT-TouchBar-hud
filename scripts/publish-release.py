@@ -2,19 +2,22 @@
 """Prepare this run's release files; remote publication requires explicit --publish."""
 import argparse
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
+import tempfile
 from urllib.parse import quote
 
 from release_metadata import (ARCHES, ReleaseError, asset_name, file_record, git,
                               require, resolve_tag, sha, source_metadata, tag_reference_commit,
-                              validate_tag, write_json)
+                              validate_tag, validate_artifact, write_json)
 
 
 _content_spec = importlib.util.spec_from_file_location("public_content", Path(__file__).with_name("check-public-content.py"))
@@ -28,6 +31,7 @@ def check_payload(name, data):
 
 
 READ_BACKOFF_SECONDS = (0, 1, 2, 4, 8)
+MAX_ASSET_BYTES = 64 * 1024 * 1024
 
 
 def release_identifier(release):
@@ -44,21 +48,25 @@ class GitHub:
         self.repository = repository
 
     def command(self, *args, payload=None, missing_ok=False):
-        result = subprocess.run(["gh", *args], input=payload, text=True, capture_output=True)
-        if missing_ok and result.returncode and "HTTP 404" in result.stderr:
+        if isinstance(payload, str):
+            payload = payload.encode("utf-8")
+        result = subprocess.run(["gh", *args], input=payload, capture_output=True)
+        stderr = result.stderr.decode("utf-8", errors="replace") if isinstance(result.stderr, bytes) else result.stderr
+        if missing_ok and result.returncode and "HTTP 404" in stderr:
             return None
-        require(result.returncode == 0, f"GitHub command failed: {result.stderr.strip()}")
-        return result.stdout
+        require(result.returncode == 0, "GitHub command failed; details omitted")
+        return result.stdout.decode("utf-8") if isinstance(result.stdout, bytes) else result.stdout
 
     def api(self, path, method="GET", payload=None, missing_ok=False, paginate=False):
-        if payload is not None and method != "GET":
-            check_payload("payload.json", json.dumps(payload).encode())
+        serialized = None if payload is None else json.dumps(payload).encode("utf-8")
+        if serialized is not None and method != "GET":
+            check_payload("payload.json", serialized)
         args = ["api", "--hostname", "github.com", "--method", method, f"repos/{self.repository}/{path}"]
         if paginate:
             args += ["--paginate", "--slurp"]
         if payload is not None:
             args += ["--input", "-"]
-        result = self.command(*args, payload=None if payload is None else json.dumps(payload), missing_ok=missing_ok)
+        result = self.command(*args, payload=serialized, missing_ok=missing_ok)
         return None if result is None else json.loads(result)
 
     def release(self, tag):
@@ -103,24 +111,38 @@ class GitHub:
         require(reference.get("ref") == f"refs/tags/{tag}", "Release tag is missing")
         return tag_reference_commit(reference, lambda value: self.api(f"git/tags/{value}"))
 
-    def create(self, tag, notes, source_sha):
-        # Preserve --verify-tag semantics: never create a missing or moved tag.
+    def create(self, tag, notes, source_sha, expected=None):
+        # Read once before the remote lookup, then reject any intervening change.
+        notes = Path(notes)
+        file_record(notes)
+        data = notes.read_bytes()
+        check_payload("RELEASE_NOTES.md", data)
+        record = {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+        require(expected is None or record == expected, "Release notes changed")
         require(self.source(tag) == sha(source_sha), "Tag moved before draft creation")
+        require(file_record(notes) == record, "Release notes changed")
         return self.api("releases", method="POST", payload={
             "tag_name": tag, "target_commitish": source_sha, "name": f"GPT HUD {tag}",
-            "body": Path(notes).read_text(encoding="utf-8"), "draft": True, "prerelease": False})
+            "body": data.decode("utf-8"), "draft": True, "prerelease": False})
 
-    def upload(self, release, path):
+    def upload(self, release, path, expected=None):
         identifier, path = release_identifier(release), Path(path)
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            require(stat.S_ISREG(info.st_mode), "Not a regular file")
+            require(info.st_size <= MAX_ASSET_BYTES, "Release asset exceeds size limit")
+            data = stream.read(MAX_ASSET_BYTES + 1)
+        require(len(data) <= MAX_ASSET_BYTES, "Release asset exceeds size limit")
+        actual = {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+        require(expected is None or actual == expected, "Release asset changed")
         if path.suffix.lower() in {".json", ".txt", ".md"}:
-            check_payload(path.name, path.read_bytes())
-        # Use the validated ID on a fixed GitHub host, never a response-provided URL.
-        # No overwrite or write retries: uncertain uploads are reconciled on rerun.
+            check_payload(path.name, data)
         url = (f"https://uploads.github.com/repos/{self.repository}/releases/{identifier}/assets"
                f"?name={quote(path.name, safe='')}")
         self.command("api", "--hostname", "github.com", "--method", "POST", url,
                      "--header", "Content-Type: application/octet-stream",
-                     "--header", f"Content-Length: {path.stat().st_size}", "--input", str(path))
+                     "--header", f"Content-Length: {len(data)}", "--input", "-", payload=data)
 
 def prepare(source, source_sha, repository, run_id, artifacts, output, tag=None):
     require(git("rev-parse", "HEAD", cwd=source) == sha(source_sha), "Source checkout does not match the locked SHA")
@@ -133,22 +155,8 @@ def prepare(source, source_sha, repository, run_id, artifacts, output, tag=None)
     require({entry.name for entry in artifacts.iterdir()} == set(ARCHES), "Expected exactly two architecture directories")
     files = {}
     for arch in ARCHES:
-        folder = artifacts / arch
-        name = asset_name(version, arch)
-        require(folder.is_dir() and not folder.is_symlink(), f"Invalid architecture directory: {arch}")
-        require({entry.name for entry in folder.iterdir()} == {name, "SHA256SUMS.txt", "manifest.json"},
-                f"Unexpected or missing architecture files: {arch}")
-        file_record(folder / "manifest.json")
-        manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
-        expected = {"schema_version": 2, "repository": repository, "source_sha": source_sha,
-                    "version": version, "build": build, "architecture": arch, "run_id": run_id}
-        for key, value in expected.items():
-            require(manifest.get(key) == value, f"Architecture manifest mismatch: {arch}/{key}")
-        files[arch] = {"name": name, **file_record(folder / name)}
-        require(manifest.get("file") == files[arch], f"DMG digest or size mismatch: {arch}")
-        file_record(folder / "SHA256SUMS.txt")
-        require((folder / "SHA256SUMS.txt").read_text(encoding="utf-8") == f"{files[arch]['sha256']}  {name}\n",
-                f"Checksum mismatch: {arch}")
+        files[arch] = validate_artifact(artifacts / arch, source_sha, repository, run_id,
+                                        arch, version, build)
     require(not output.exists() or not any(output.iterdir()), "Release output must be empty")
     output.mkdir(parents=True, exist_ok=True)
     for arch, record in files.items():
@@ -199,7 +207,7 @@ def read_release(api, identifier, expected, tag, notes, complete=False):
                        "leaving draft unpublished; retry this publish job")
 
 
-def publish(api, report, directory):
+def _publish(api, report, directory, original):
     directory = Path(directory)
     tag, source_sha = report["tag"], report["source_sha"]
     require(api.source(tag) == source_sha, "Tag moved after source resolution")
@@ -215,9 +223,16 @@ def publish(api, report, directory):
     notes = (directory / "RELEASE_NOTES.md").read_text(encoding="utf-8")
     for name in ("RELEASE_NOTES.md", "SHA256SUMS.txt", "build-manifest.json"):
         check_payload(name, (directory / name).read_bytes())
+    originals = {name: file_record(original / name) for name in names + ["RELEASE_NOTES.md"]}
+    def unchanged():
+        require(all(file_record(original / name) == record for name, record in originals.items()),
+                "Prepared publication files changed")
+        require(all(file_record(directory / name) == record for name, record in originals.items()),
+                "Publication snapshot changed")
     release = api.release(tag)
     if release is None:
-        release = api.create(tag, directory / "RELEASE_NOTES.md", source_sha)
+        unchanged()
+        release = api.create(tag, directory / "RELEASE_NOTES.md", source_sha, originals["RELEASE_NOTES.md"])
         missing_assets(release, expected, tag, notes)
         require(release["draft"] is True, "Create response does not confirm a draft")
     identifier = release_identifier(release)
@@ -228,17 +243,30 @@ def publish(api, report, directory):
         return {"status": "already-published", "url": release.get("html_url")}
     require(release.get("draft") is True, "Release draft state is missing")
     for name in missing:
-        api.upload(release, directory / name)
+        unchanged()
+        api.upload(release, directory / name, expected[name])
     release = read_release(api, identifier, expected, tag, notes, complete=True)
     require(not missing_assets(release, expected, tag, notes), "Draft is incomplete; leaving it unpublished")
     require(release.get("draft") is True, "Release changed during upload; retry verification")
     require(api.source(tag) == source_sha, "Tag moved during upload; leaving the draft unpublished")
+    unchanged()
     result = api.api(f"releases/{release['id']}", method="PATCH", payload={"draft": False, "make_latest": "legacy"})
     require(release_identifier(result) == identifier, "Publication response has a different release ID")
     remaining = missing_assets(result, expected, tag, notes)
     require(result.get("draft") is False and not remaining,
             "GitHub response does not confirm a complete public release; retry verification")
     return {"status": "published", "url": result.get("html_url")}
+
+
+def publish(api, report, directory):
+    original = Path(directory)
+    with tempfile.TemporaryDirectory(prefix="release-snapshot-") as temp:
+        snapshot = Path(temp)
+        for name in [asset_name(report["version"], arch) for arch in ARCHES] + [
+                "SHA256SUMS.txt", "build-manifest.json", "RELEASE_NOTES.md"]:
+            file_record(original / name)
+            shutil.copyfile(original / name, snapshot / name)
+        return _publish(api, report, snapshot, original)
 
 
 def main():
@@ -280,6 +308,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (ReleaseError, public_content.CheckError, OSError, ValueError, KeyError, TypeError) as error:
-        print(f"Release preparation/publication failed: {error}", file=sys.stderr)
+    except (ReleaseError, public_content.CheckError, OSError, ValueError, KeyError, TypeError):
+        print("Release preparation/publication failed; details omitted", file=sys.stderr)
         sys.exit(1)

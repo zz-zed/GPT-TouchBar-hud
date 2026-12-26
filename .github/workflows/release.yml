@@ -96,40 +96,64 @@ jobs:
         run: bash scripts/build-app.sh
       - name: Native smoke tests
         id: smoke
-        run: bash scripts/test-core.sh --smoke
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          if [[ "$ARCH" == arm64 ]]; then
+            bash scripts/test-core.sh --helper-smoke
+          else
+            bash scripts/test-core.sh --smoke
+          fi
       - name: Package the built App
         id: package
         env:
           HUD_PACKAGE_ARCH: ${{ matrix.arch }}
-        run: bash scripts/package-dmg.sh
+        run: |
+          RELEASE_PAYLOAD_DIR="$(HUD_WORK_ROOT="$RUNNER_TEMP" python3 scripts/private_work.py release-payload)"
+          HUD_DIST_DIR="$RELEASE_PAYLOAD_DIR" bash scripts/package-dmg.sh
+          printf 'directory=%s\n' "$RELEASE_PAYLOAD_DIR" >> "$GITHUB_OUTPUT"
       - name: Record this run's artifact
         id: metadata
         env:
           SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
-          VERSION: ${{ steps.source.outputs.version }}
           ARCH: ${{ matrix.arch }}
+          RELEASE_PAYLOAD_DIR: ${{ steps.package.outputs.directory }}
         run: |
-          python3 scripts/release_metadata.py create \
+          python3 scripts/release_metadata.py record \
             --source . --source-sha "$SOURCE_SHA" --repository "$GITHUB_REPOSITORY" \
             --run-id "$GITHUB_RUN_ID" --arch "$ARCH" \
-            --dmg "dist/GPT-TouchBar-HUD-$VERSION-$ARCH.dmg" \
-            --output build/release-payload
+            --directory "$RELEASE_PAYLOAD_DIR"
       - name: Verify actual DMG and retained upgrade paths
         id: verify
         env:
           VERSION: ${{ steps.source.outputs.version }}
           ARCH: ${{ matrix.arch }}
+          RELEASE_PAYLOAD_DIR: ${{ steps.package.outputs.directory }}
         run: |
           bash scripts/verify-package.sh --arch "$ARCH" \
-            --dmg "build/release-payload/GPT-TouchBar-HUD-$VERSION-$ARCH.dmg" \
-            --checksums build/release-payload/SHA256SUMS.txt \
-            --output "build/package-verification/$ARCH"
+            --dmg "$RELEASE_PAYLOAD_DIR/GPT-TouchBar-HUD-$VERSION-$ARCH.dmg" \
+            --checksums "$RELEASE_PAYLOAD_DIR/SHA256SUMS.txt" \
+            --output "$RUNNER_TEMP/package-verification/$ARCH"
+      - name: Validate exact architecture upload
+        id: artifact_check
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.source_sha }}
+          ARCH: ${{ matrix.arch }}
+          RELEASE_PAYLOAD_DIR: ${{ steps.package.outputs.directory }}
+        run: |
+          python3 scripts/release_metadata.py verify --source . --source-sha "$SOURCE_SHA" \
+            --repository "$GITHUB_REPOSITORY" --run-id "$GITHUB_RUN_ID" --arch "$ARCH" \
+            --directory "$RELEASE_PAYLOAD_DIR"
       - name: Upload verified architecture payload
         id: payload
+        if: steps.artifact_check.outcome == 'success'
         uses: actions/upload-artifact@v7
         with:
           name: release-${{ steps.source.outputs.source_sha }}-${{ matrix.arch }}
-          path: build/release-payload
+          path: |
+            ${{ steps.package.outputs.directory }}/GPT-TouchBar-HUD-${{ steps.source.outputs.version }}-${{ matrix.arch }}.dmg
+            ${{ steps.package.outputs.directory }}/SHA256SUMS.txt
+            ${{ steps.package.outputs.directory }}/manifest.json
           if-no-files-found: error
           overwrite: true
           retention-days: 30
@@ -150,22 +174,27 @@ jobs:
           PACKAGE: ${{ steps.package.outcome }}
           METADATA: ${{ steps.metadata.outcome }}
           VERIFY: ${{ steps.verify.outcome }}
+          ARTIFACT_CHECK: ${{ steps.artifact_check.outcome }}
           PAYLOAD: ${{ steps.payload.outcome }}
         run: |
+          SUMMARY_DIR="$(HUD_WORK_ROOT="$RUNNER_TEMP" python3 scripts/private_work.py release-failure)"
+          SUMMARY_FILE="$SUMMARY_DIR/public-failure-summary.json"
+          if [[ "$ARTIFACT_CHECK" == failure ]]; then PAYLOAD=failure; fi
           python3 scripts/public-failure-summary.py --version "$VERSION" --arch "$ARCH" \
-            --source-sha "$SOURCE_SHA" --output build/public-failure-summary.json \
+            --source-sha "$SOURCE_SHA" --output "$SUMMARY_FILE" \
             --step "source=$SOURCE" --step "publication=$PUBLICATION" --step "sdk=$SDK" --step "helpers=$HELPERS" \
             --step "core=$CORE" --step "build=$BUILD" --step "smoke=$SMOKE" \
             --step "package=$PACKAGE" --step "metadata=$METADATA" \
             --step "verify=$VERIFY" --step "payload=$PAYLOAD"
-          python3 scripts/check-public-content.py --payload build/public-failure-summary.json
+          python3 scripts/check-public-content.py --payload "$SUMMARY_FILE"
+          printf 'file=%s\n' "$SUMMARY_FILE" >> "$GITHUB_OUTPUT"
       - name: Upload verification failure summary
         if: failure() && steps.failure_summary.outcome == 'success'
         continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: verification-${{ matrix.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: build/public-failure-summary.json
+          path: ${{ steps.failure_summary.outputs.file }}
           if-no-files-found: ignore
           retention-days: 7
 
@@ -183,21 +212,27 @@ jobs:
           fetch-depth: 1
           fetch-tags: false
           persist-credentials: false
+      - name: Prepare external release workspace
+        id: release_work
+        run: |
+          RELEASE_WORK_DIR="$(HUD_WORK_ROOT="$RUNNER_TEMP" python3 scripts/private_work.py release-publication)"
+          printf 'directory=%s\n' "$RELEASE_WORK_DIR" >> "$GITHUB_OUTPUT"
       - name: Download ARM payload from this run
         uses: actions/download-artifact@v8
         with:
           name: release-${{ needs.build.outputs.source_sha }}-arm64
-          path: downloads/arm64
+          path: ${{ steps.release_work.outputs.directory }}/downloads/arm64
       - name: Download Intel payload from this run
         uses: actions/download-artifact@v8
         with:
           name: release-${{ needs.build.outputs.source_sha }}-x86_64
-          path: downloads/x86_64
+          path: ${{ steps.release_work.outputs.directory }}/downloads/x86_64
       - name: Verify, assemble and publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SOURCE_SHA: ${{ needs.build.outputs.source_sha }}
           RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_WORK_DIR: ${{ steps.release_work.outputs.directory }}
         run: |
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           depth_args=()
@@ -209,5 +244,5 @@ jobs:
             "+refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
           python3 scripts/publish-release.py \
             --source . --source-sha "$SOURCE_SHA" --repository "$GITHUB_REPOSITORY" \
-            --run-id "$GITHUB_RUN_ID" --artifacts downloads --output release-stage \
+            --run-id "$GITHUB_RUN_ID" --artifacts "$RELEASE_WORK_DIR/downloads" --output "$RELEASE_WORK_DIR/release-stage" \
             --tag "$RELEASE_TAG" --publish

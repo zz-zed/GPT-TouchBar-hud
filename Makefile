@@ -16,10 +16,12 @@ install-hooks:
 public-content:
 	python3 Tests/PublicContentTests.py
 	python3 Tests/PublicContentGitTests.py
+	python3 Tests/PrivateWorkTests.py
+	python3 Tests/PublicTextPublishTests.py
 	python3 scripts/check-public-content.py
 
 check: public-content
-	bash scripts/test-release-workflows.sh
+	bash scripts/test-release-workflows.sh --public-text-already-checked
 	bash scripts/test-core.sh
 	bash scripts/build-app.sh
 	bash scripts/verify-app.sh

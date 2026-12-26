@@ -57,8 +57,9 @@ def main():
     args = parser.parse_args()
     if args.samples < 1:
         parser.error("At least one sample is required")
-    args.output = args.output.resolve()
-    args.output.mkdir(parents=True, exist_ok=False)
+    from private_work import external_output_path
+    args.output = external_output_path(args.output)
+    args.output.mkdir(parents=True, exist_ok=False, mode=0o700)
     commits = {name: git("rev-parse", ref + "^{commit}").decode().strip()
                for name, ref in [("baseline", args.baseline), ("candidate", args.candidate)]}
     snapshots = {name: git("archive", commit, *ROOTS) for name, commit in commits.items()}

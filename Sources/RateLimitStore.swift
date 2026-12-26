@@ -40,6 +40,7 @@ final class RateLimitStore {
     private var isStarted = false
     private var isSuspended = false
     private var consecutiveTimeouts = 0
+    private var consecutiveReadFailures = 0
     private(set) var quotaReadCount = 0
     private var generation = 0
     private var requestGeneration = 0
@@ -102,6 +103,7 @@ final class RateLimitStore {
 
         client.onAccountUpdated = { [weak self] in
             guard let self, self.connectionRevision == attempt, self.connectionState == .connected else { return }
+            self.quotaRetryCount = 0
             self.invalidateSnapshot()
             self.refresh()
         }
@@ -146,6 +148,8 @@ final class RateLimitStore {
     }
 
     private func invalidateSnapshot() {
+        consecutiveTimeouts = 0
+        consecutiveReadFailures = 0
         requestGeneration += 1
         refreshInFlight = false
         quotaReader.invalidate()
@@ -161,9 +165,9 @@ final class RateLimitStore {
         retryTimer?.invalidate()
         retryTimer = nil
         retryCount = 0
+        quotaRetryCount = 0
         forceTokenUsageAfterConnection = false
         generation += 1
-        consecutiveTimeouts = 0
         invalidateSnapshot()
         timer?.invalidate()
         timer = nil
@@ -206,6 +210,7 @@ final class RateLimitStore {
                     self.timer?.fireDate = Date().addingTimeInterval(60)
                 }
                 self.consecutiveTimeouts = 0
+                self.consecutiveReadFailures = 0
                 if self.verifiedAccountKey != nil, self.verifiedAccountKey != snapshot.accountKey {
                     self.state = .initial
                     self.verifiedAccountKey = nil
@@ -216,16 +221,22 @@ final class RateLimitStore {
                 self.verifiedAccountKey = snapshot.accountKey
                 self.apply(snapshot.response)
             case .failure(let error):
-                if case CodexAppServerError.requestTimedOut = error {
-                    self.consecutiveTimeouts += 1
-                } else {
-                    self.consecutiveTimeouts = 0
-                }
-                if case CodexAppServerError.processUnavailable = error {
+                // Count a completed quota read once, regardless of its identity probes.
+                switch error {
+                case CodexAppServerError.processUnavailable:
                     self.connectionFailed(error)
                     return
+                case CodexAppServerError.requestTimedOut:
+                    self.consecutiveTimeouts += 1
+                    self.consecutiveReadFailures += 1
+                case CodexAppServerError.serverError:
+                    self.consecutiveTimeouts = 0
+                    self.consecutiveReadFailures += 1
+                default:
+                    self.consecutiveTimeouts = 0
+                    self.consecutiveReadFailures = 0
                 }
-                if self.consecutiveTimeouts >= 2 {
+                if self.consecutiveTimeouts >= 2 || self.consecutiveReadFailures >= 3 {
                     self.client.stop()
                     self.connectionFailed(error)
                     return
@@ -257,7 +268,6 @@ final class RateLimitStore {
            ProcessInfo.processInfo.systemUptime - connectedAt >= 60 { retryCount = 0 }
         connectionEstablishedAt = nil
         connectionState = .waitingToRetry
-        consecutiveTimeouts = 0
         invalidateSnapshot()
         timer?.invalidate()
         timer = nil
@@ -281,7 +291,7 @@ final class RateLimitStore {
 
     private func startTimer() {
         timer?.invalidate()
-        quotaRetryCount = 0
+        // Preserve quota backoff across handshakes until a read actually succeeds.
         let poll = Timer(fire: Date().addingTimeInterval(60), interval: 60, repeats: true) { [weak self] _ in
             self?.refresh()
         }

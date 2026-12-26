@@ -32,6 +32,8 @@ jobs:
         run: |
           python3 Tests/PublicContentTests.py
           python3 Tests/PublicContentGitTests.py
+          python3 Tests/PrivateWorkTests.py
+          python3 Tests/PublicTextPublishTests.py
       - name: Check outgoing history and final PR text
         run: python3 scripts/public-content-ci.py
       - name: Select build scope

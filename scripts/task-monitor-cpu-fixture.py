@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Copy only local task metadata and required logs into a private benchmark fixture.
+"""Copy explicitly supplied synthetic task input into an isolated benchmark fixture.
 
-Source access is read-only. The copy contains private session content and must stay
-under ignored build storage; only aggregate results may be committed or shared.
+Source access is read-only. Use synthetic or reviewed, sanitized inputs only.
+Working copies stay outside the source checkout; only aggregate results may be shared.
 Calling this again with a fixture as source clones the same frozen input.
 """
 import argparse
@@ -13,13 +13,14 @@ from pathlib import Path
 import shutil
 import sqlite3
 from urllib.parse import unquote, urlparse
+from private_work import external_output_path
 
 parser = argparse.ArgumentParser()
 parser.add_argument("source", type=Path)
 parser.add_argument("destination", type=Path)
 args = parser.parse_args()
 source = args.source.absolute()
-destination = args.destination.absolute()
+destination = external_output_path(args.destination)
 if destination.exists():
     raise SystemExit("Destination must be new; existing files are never replaced")
 os.umask(0o077)
@@ -79,6 +80,7 @@ for entry in checkpoint["entries"]:
 state = destination / checkpoint_name
 state.parent.mkdir(mode=0o700)
 state.write_text(json.dumps(checkpoint, separators=(",", ":")))
+(destination / ".hud-benchmark-fixture").write_text("task-monitor-cpu-v1\n")
 print(json.dumps({"entries": len(checkpoint["entries"]), "indexed_rows": len(rows),
                   "copied_logs": copied, "copied_bytes": total_bytes,
                   "missing_logs": len(needed) - copied, "log_input_sha256": digest.hexdigest()}))

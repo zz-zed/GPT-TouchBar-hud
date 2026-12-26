@@ -48,8 +48,10 @@ HookHelper/main.swift
 LICENSE
 Makefile
 Marketing/ReadmeMenuCapture.swift
+Marketing/VerifyArtworkRender.swift
 Marketing/capture-readme-menu.sh
 Marketing/readme-hero-v4.png
+Marketing/readme-menu-artwork.py
 Marketing/readme-native-balanced-reset-alignment.png
 Marketing/readme-native-menu-summary-v3.png
 Marketing/readme-native-menu-summary.png
@@ -219,7 +221,6 @@ Tests/Fixtures/ResetNews/feed-mixed.json
 Tests/Fixtures/ResetNews/feed-timing-reply-20261022.json
 Tests/Fixtures/ResetNews/forecast-active-watch-20261022.json
 Tests/Fixtures/ResetNews/timeline-mixed.json
-Tests/Fixtures/ci-regression-layout-v1.json
 Tests/GitHubReleaseFallbackTests.swift
 Tests/HUDMaterialTests.swift
 Tests/HistoricalSourceFixtureTests.py
@@ -273,6 +274,8 @@ Tests/NotchSimulationSupport.swift
 Tests/PersistentTouchBarTests.swift
 Tests/PublicContentGitTests.py
 Tests/PublicContentTests.py
+Tests/PrivateWorkTests.py
+Tests/PublicTextPublishTests.py
 Tests/PublicReleaseVerificationTests.py
 Tests/QuotaAlertTests.swift
 Tests/ReleaseGitHubAdapterTests.py
@@ -360,6 +363,8 @@ scripts/probe-hooks-runtime.py
 scripts/public-content-ci.py
 scripts/public-failure-summary.py
 scripts/publish-release.py
+scripts/private_work.py
+scripts/publish-public-text.py
 scripts/release_metadata.py
 scripts/release_source_map.py
 scripts/replay-task-lifecycle.sh

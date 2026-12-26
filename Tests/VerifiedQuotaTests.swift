@@ -117,6 +117,7 @@ private final class RetryObserver: DiagnosticRecording {
         testConnectionRecovery()
         testSuspensionAndTimeouts()
         testUnlockQuotaRecovery()
+        testReadFailureBackoff()
         testPipeFailures()
         testWindowClassification()
         print("Verified quota checks passed: \(checks)")
@@ -234,6 +235,36 @@ private final class RetryObserver: DiagnosticRecording {
         store.stop()
     }
 
+    static func testReadFailureBackoff() {
+        let client = FakeQuotaClient()
+        let retries = RetryObserver()
+        let store = RateLimitStore(client: client, retryDelays: [0.03, 0.08], diagnostics: retries)
+        store.start()
+        client.quota = .failure(CodexAppServerError.serverError("temporarily unavailable"))
+        store.refresh(); store.refresh()
+        client.account = "account-b"
+        client.onAccountUpdated?()
+        check(client.stops == 0, "A new account starts its own failure streak")
+        client.quota = .success(response(remaining: 71))
+        store.refresh()
+        client.quota = .failure(CodexAppServerError.serverError("temporarily unavailable"))
+        store.refresh(); store.refresh()
+        check(client.stops == 0, "Success clears previous read failures")
+        let oldClose = client.onConnectionClosed
+        client.quota = .failure(CodexAppServerError.requestTimedOut)
+        store.refresh()
+        check(client.stops == 1 && store.verifiedAccountKey == nil, "Mixed failures close the stale connection")
+        client.quota = .failure(CodexAppServerError.serverError("temporarily unavailable"))
+        spinUntil { client.starts == 2 }
+        oldClose?(CodexAppServerError.processUnavailable)
+        spinUntil { client.stops == 2 }
+        check(retries.delays == [30, 80], "Repeated failures back off across successful handshakes")
+        store.setSuspended(true)
+        spin(0.15)
+        check(client.starts == 2, "Lock cancels reconnect after repeated server errors")
+        store.stop()
+    }
+
     static func testSuspensionAndTimeouts() {
         let client = FakeQuotaClient()
         let observer = QuotaObserver()
@@ -281,6 +312,7 @@ private final class RetryObserver: DiagnosticRecording {
     // Run a second copy of this test executable, never an installed host.
     private static func fixtureServer() throws {
         var mode = ""
+        var failQuota = false
         while let line = readLine() {
             let message = try JSONSerialization.jsonObject(with: Data(line.utf8)) as! [String: Any]
             let id = message["id"] as! Int
@@ -293,6 +325,7 @@ private final class RetryObserver: DiagnosticRecording {
             if method == "initialize" {
                 let params = message["params"] as! [String: Any]
                 mode = (params["clientInfo"] as! [String: Any])["version"] as! String
+                failQuota = mode == "serverErrors" && id == 1
                 if mode == "broken" { try FileHandle.standardInput.close() }
                 try reply([:])
                 if mode == "blocked" || mode == "broken" || (mode == "reconnect" && id == 1) {
@@ -303,6 +336,12 @@ private final class RetryObserver: DiagnosticRecording {
                 if mode == "late" && id == 2 { Thread.sleep(forTimeInterval: 0.55) }
                 try reply(["account": ["sequence": id == 2 ? "old" : "current"]])
             } else if method == "account/rateLimits/read" {
+                if failQuota {
+                    var data = try JSONSerialization.data(withJSONObject: ["id": id, "error": ["message": "unavailable"]])
+                    data.append(10)
+                    try FileHandle.standardOutput.write(contentsOf: data)
+                    continue
+                }
                 try reply(["rateLimits": ["primary": ["usedPercent": 40, "windowDurationMins": 300]]])
             } else {
                 try reply(["summary": ["lifetimeTokens": 17]])
@@ -361,6 +400,15 @@ private final class RetryObserver: DiagnosticRecording {
         guard case .failure(CodexAppServerError.requestTimedOut) = results[0] else { preconditionFailure("Expected timeout") }
         check((try? results[1].get())?.contains("current") == true, "Late reply does not satisfy a newer request")
         late.stop()
+
+        let failing = RateLimitStore(client: makeClient("serverErrors", timeout: 2), retryDelays: [0.03])
+        let recovered = QuotaObserver()
+        failing.delegate = recovered
+        failing.start()
+        spinUntil { failing.verifiedAccountKey != nil }
+        check(failing.quotaReadCount == 4 && recovered.states.last?.fiveHour?.remainingPercent == 60,
+              "Three server errors replace a responsive child and verify the replacement quota")
+        failing.stop()
 
         let store = RateLimitStore(client: makeClient("reconnect"), retryDelays: [0.03])
         let observer = QuotaObserver()

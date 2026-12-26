@@ -63,6 +63,32 @@ bash scripts/test-hook-installer.sh
 
 Hooks 测试使用隔离配置与测试 helper，不会启用用户的 Hooks。真实宿主的信任、执行覆盖和长期准确性仍需单独验证。
 
+## 更新 README 菜单截图
+
+在 macOS 运行 `bash Marketing/capture-readme-menu.sh`。脚本使用固定演示数据，在仓库外的私有目录保存 `original.png`。默认父目录为 `~/Library/Application Support/GPT HUD Private Artwork`，可通过 `HUD_WORK_ROOT` 指定仓库外的其他位置。设备 ICC 只在原图已有明确 Display P3 标记时移除，原件和其余 PNG 块逐字节保留。需要另行审查来源凭证的图会停止处理。
+
+候选图通过公开内容检查，并在 macOS 原生 Display P3、sRGB 渲染中与原图一致后，目录中才会出现 `candidate.png` 和 `previous-public.png`。目视对照这两张图，确认菜单内容和排版后执行：
+
+```bash
+bash Marketing/capture-readme-menu.sh promote "<检查目录>"
+```
+
+替换前重新核对候选图与原件的对应关系、公开内容和原生渲染。若当前公开图已被其他操作更新，重新生成候选图。原件和上一份公开图留在私有目录供后续核对。
+
+## 本地工作资料
+
+临时分析、原始制作输入和执行报告使用仓库外目录：
+
+```bash
+WORK_OUTPUT="$(python3 scripts/private_work.py review)"
+```
+
+每次调用生成独立目录，权限为 0700；可通过 `HUD_WORK_ROOT` 指定外部父目录。目录由创建者在用完后清理，避免误删仍需排查的报告。可重建的编译缓存仍使用 `.build/`，不属于公开附件。
+
+DMG 验证、公开版本验包、任务监测 CPU 与可靠性性能报告默认写入外部工作目录。CI/UI 编译对照工具的显式 `--output` 也必须在仓库外；解析符号链接后仍指向仓库的输出会被拒绝。该目录不能用作正式发布附件，公开结论需另行整理并通过发布检查。
+
+任务监测 CPU 对照工具要求显式设置 `HUD_CPU_SOURCE_HOME`，仅使用预先准备的合成或已审脱敏夹具，不再默认读取宿主会话目录。测试程序只接受夹具复制工具生成的隔离标记；输出目录迁移不会使真实会话变成可公开数据。
+
 `experiments/task-status-hooks/` 保留早期可行性工具，不会打入 DMG。正式原生实现位于 `HookCore/` 和 `HookHelper/`，随 App 打包但默认关闭；默认任务状态继续使用本机任务索引和近期日志进行有界推断。
 
 ## 刘海模拟与原生预览

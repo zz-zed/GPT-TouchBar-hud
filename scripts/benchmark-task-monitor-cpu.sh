@@ -4,11 +4,15 @@ cd "$(dirname "$0")/.."
 project_dir="$PWD"
 baseline_ref="${1:-947641c}"
 idle_seconds="${HUD_CPU_IDLE_SECONDS:-30}"
-run_dir="$project_dir/build/task-monitor-cpu/$(date +%Y%m%d-%H%M%S).noindex"
+[[ -n "${HUD_CPU_SOURCE_HOME:-}" ]] || {
+    echo 'Set HUD_CPU_SOURCE_HOME to an explicitly prepared synthetic fixture; live input is not selected automatically.' >&2
+    exit 2
+}
+run_dir="$(python3 scripts/private_work.py task-monitor-cpu)"
+printf 'Private benchmark output: %s\n' "$run_dir"
 mkdir -p "$run_dir/baseline-source"
-chmod 700 "$project_dir/build/task-monitor-cpu" "$run_dir"
-# Raw local input stays private and ignored. Report only aggregate measurements.
-python3 scripts/task-monitor-cpu-fixture.py "${HUD_CPU_SOURCE_HOME:-$HOME/.codex}" "$run_dir/frozen/codex" > "$run_dir/input.json"
+# Raw local input stays in the external private directory. Report only aggregates.
+python3 scripts/task-monitor-cpu-fixture.py "$HUD_CPU_SOURCE_HOME" "$run_dir/frozen/codex" > "$run_dir/input.json"
 git archive "$baseline_ref" HookCore ResetNewsCore Sources scripts | tar -x -C "$run_dir/baseline-source"
 build_benchmark() (
     cd "$1"

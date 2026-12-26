@@ -39,6 +39,8 @@ def main():
     args = parser.parse_args()
     if args.samples < 1:
         parser.error("At least one sample is required")
+    from private_work import external_output_path
+    args.output = external_output_path(args.output)
     candidate = git("rev-parse", args.candidate + "^{commit}").decode().strip()
     baseline = git("rev-parse", args.baseline + "^{commit}").decode().strip()
     # The reference establishes unchanged production code and assertions. Timing
@@ -54,8 +56,7 @@ def main():
         digests[fixture] = hashlib.sha256(before).hexdigest()
     snapshot = git("archive", candidate, *ROOTS)
     fixtures = list(reversed(FIXTURES)) if args.reverse_fixtures else FIXTURES
-    args.output = args.output.resolve()
-    args.output.mkdir(parents=True, exist_ok=False)
+    args.output.mkdir(parents=True, exist_ok=False, mode=0o700)
     report = {"candidate": candidate, "assertionReference": baseline, "fixtureBodySHA256": digests,
               "samples": args.samples, "projectCaches": "fresh per mode", "systemCaches": "not cleared",
               "compiler": subprocess.check_output(["swiftc", "--version"], text=True).strip(), "rows": []}

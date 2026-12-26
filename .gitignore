@@ -9,6 +9,8 @@
 /backups/
 /Design/
 /.local/
+/.impeccable/
+/designs/
 xcuserdata/
 
 # OS/editor files and machine-specific artifact preview sessions.
@@ -24,6 +26,13 @@ xcuserdata/
 !.env.example
 !.env.sample
 !.env.template
+
+# Signing key and certificate backups belong outside the checkout.
+*.p12
+*.pfx
+*.p8
+*.keychain
+*.keychain-db
 
 # Runtime logs and raw validation records stay local.
 *.log
